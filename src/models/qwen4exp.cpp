@@ -6,6 +6,7 @@
 #include "models.h"
 
 #include <cmath>
+#include <cstring>
 
 // strixllama: rank of the draft head's low-rank pre-score (nextn.lr_proj / lr_scores)
 static constexpr int64_t QWEN4EXP_MTP_LR_RANK = 512;
@@ -998,7 +999,27 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
         const int64_t n_z = (int64_t) hparams.ssm_d_state * hparams.ssm_dt_rank;
         ggml_tensor * qkv;
         ggml_tensor * z;
-        qwen4exp_split_projection(ctx0, qkvz, qkvz->ne[0] - n_z, qkv, z);
+        ggml_tensor * w = model.layers[il].wqkv_z;
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        using defer_gate_fn = bool (*)(ggml_backend_dev_t, const ggml_tensor *, int64_t, int64_t);
+        const auto defer_gate = dev && qkvz->src[0] == w && qkvz->src[1] == input && loras->empty()
+            ? (defer_gate_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_cuda_can_defer_gate")
+            : nullptr;
+        if (defer_gate && defer_gate(dev, qkvz, n_z, hparams.ssm_d_state)) {
+            // Recurrence needs the prefix first. The gate rows can run in the RMS epilogue after recurrence.
+            const int64_t n_qkv = w->ne[1] - n_z;
+            auto product = [&](int64_t row, int64_t count) {
+                ggml_tensor * rows = ggml_view_2d(ctx0, w, w->ne[0], count, w->nb[1], row * w->nb[1]);
+                ggml_tensor * mm = ggml_mul_mat(ctx0, rows, input);
+                std::memcpy(mm->op_params, qkvz->op_params, sizeof(mm->op_params));
+                return mm;
+            };
+            qkv = product(0, n_qkv);
+            z = product(n_qkv, n_z);
+            ggml_format_name(z->src[0], "%s (z)", w->name);
+        } else {
+            qwen4exp_split_projection(ctx0, qkvz, qkvz->ne[0] - n_z, qkv, z);
+        }
         qkv = ggml_reshape_3d(ctx0, qkv, qkv->ne[0], n_seq_tokens, n_seqs);
         cb(qkv, "linear_attn_qkv_mixed", il);
         cb(z, "z", il);
