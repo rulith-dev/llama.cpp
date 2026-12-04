@@ -1085,8 +1085,8 @@ static bool qwen4exp_qsa_flag(const char *name) {
     return value && atoi(value)!=0;
 }
 
-static bool qwen4exp_qsa_prefill_heads_ok(const llama_hparams & hparams) {
-    return hparams.n_head_kv() > 0 && hparams.n_head() == 12LL * hparams.n_head_kv();
+static bool qwen4exp_qsa_head_ratio(const llama_hparams & hparams, int64_t heads) {
+    return hparams.n_head_kv() > 0 && hparams.n_head() == heads * hparams.n_head_kv();
 }
 
 // strixllama: may an attention over n_kv cells go without the dense mask? Only the qsa3 kernel honours the selected
@@ -1095,8 +1095,13 @@ static bool qwen4exp_qsa_prefill_heads_ok(const llama_hparams & hparams) {
 // of the window - other conversations and later positions included. Up to 0.2.7 the kernel stopped at 262140 cells
 // (16-bit block numbers), and 0.2.7's ragged ubatches, a prompt chunk next to three long answers, spanned more once
 // the four held ~262K cells together: ~20 ms a token, for a wrong result.
-static bool qwen4exp_qsa_maskless_ok(const llama_hparams & hparams, int64_t n_kv, int64_t n_tps) {
-    return n_tps >= 128 && n_kv <= INT32_MAX - 3 && qwen4exp_qsa_prefill_heads_ok(hparams) && qwen4exp_qsa_flag("LLAMA_QSA_NO_DENSE_MASK");
+static bool qwen4exp_qsa_maskless_ok(const llama_hparams & hparams, int64_t n_kv, int64_t n_tps, int64_t pool_ratio) {
+    if (n_tps < 128 || n_kv > INT32_MAX - 3 || !qwen4exp_qsa_flag("LLAMA_QSA_NO_DENSE_MASK")) {
+        return false;
+    }
+    return qwen4exp_qsa_head_ratio(hparams, 12) ||
+        (qwen4exp_qsa_head_ratio(hparams, 8) && n_kv % 4 == 0 && hparams.indexer_top_k + pool_ratio - 1 <= 2560 &&
+         qwen4exp_qsa_flag("LLAMA_QSA_FA_V3") && qwen4exp_qsa_flag("LLAMA_QSA_PACK_KEYS") && qwen4exp_qsa_flag("LLAMA_QSA_PACK_VALUES"));
 }
 
 static int64_t qwen4exp_query_strip(int64_t n_tokens, int64_t n_stream);
@@ -1205,7 +1210,7 @@ public:
         res &= compact || bias->ne[1] == params.ubatch.n_tokens/n_stream;
         res &= (tail_idxs != nullptr) == blocks;
         res &= compact == (scalar && qwen4exp_qsa_flag("LLAMA_QSA_COMPACT_METADATA"));
-        res &= maskless == (scalar && qwen4exp_qsa_maskless_ok(params.hparams, n_kv, params.ubatch.n_tokens/n_stream));
+        res &= maskless == (scalar && qwen4exp_qsa_maskless_ok(params.hparams, n_kv, params.ubatch.n_tokens/n_stream, ratio));
         // strixllama: the membership inputs exist for a compact ubatch of several sequences, sized by their count
         res &= (seq_blk != nullptr) == (compact && params.ubatch.n_seqs_unq > 1);
         if (seq_blk) {
@@ -1599,7 +1604,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_top_k(
         // mask: every query of a multi-token decode batch sees the tokens after it. That is exactly the
         // MTP verification batch (2-4 tokens), whose target logits then see the drafts they are meant to
         // check. Keep the mask for anything the qsa3 kernel will not take.
-        qsa->maskless = scalar && qwen4exp_qsa_maskless_ok(hparams, n_kv, n_tps);
+        qsa->maskless = scalar && qwen4exp_qsa_maskless_ok(hparams, n_kv, n_tps, r);
         qsa->score_strip=qwen4exp_query_strip(n_tps,n_stream);
         qsa->score_key_limits=qwen4exp_score_key_limits(mctx_hyb,ubatch,n_blocks,qsa->score_strip,r,
                 hparams.indexer_top_k/r,qsa->compact,qsa->active_only);
@@ -1985,12 +1990,34 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     const int64_t n_tps = mask_all->ne[1];
     const auto shared_qsa=qsa_inps.find((uint32_t)hparams.dsv4_compress_ratios[il]);
     const char * direct_option=getenv("LLAMA_QSA_DIRECT_INDICES");
-    const bool prefill_heads_ok = qwen4exp_qsa_prefill_heads_ok(hparams);
-    const bool layout_prefill=n_tps>=128 && n_stream==1 && direct_option && atoi(direct_option)!=0 &&
+    const bool legacy_heads = qwen4exp_qsa_head_ratio(hparams, 12);
+    const bool whole_attn = qwen4exp_qsa_flag("LLAMA_QSA_WHOLE_ATTN");
+    const int64_t query_strip = qwen4exp_query_strip(n_tps, n_stream);
+    const bool want_prefill=n_tps>=128 && n_stream==1 && direct_option && atoi(direct_option)!=0 &&
         cparams.flash_attn && cparams.offload_kqv && hparams.f_max_alibi_bias==0.0f && !hparams.attn_soft_cap &&
         shared_qsa!=qsa_inps.end() && shared_qsa->second->maskless;
-    const char * whole_option=getenv("LLAMA_QSA_WHOLE_ATTN");
-    const int64_t strip=layout_prefill && whole_option && atoi(whole_option)!=0 ? n_tps : qwen4exp_query_strip(n_tps,n_stream);
+    auto find_qsa_backend = [&]() -> ggml_backend_t {
+        const auto packable = [](ggml_type type) { return type == GGML_TYPE_F16 || type == GGML_TYPE_Q8_0; };
+        if (!sched || (!whole_attn && query_strip < 128) || !packable(mctx_cur->type_k()) || !packable(mctx_cur->type_v()) ||
+                q_cur->type != GGML_TYPE_F32 || q_cur->ne[0] != 256 || q_cur->ne[1] != 8LL * hparams.n_head_kv(il) ||
+                q_cur->nb[0] != sizeof(float) || q_cur->nb[1] % 16 || q_cur->nb[2] % 16) {
+            return nullptr;
+        }
+        ggml_backend_dev_t dev = model.dev_layer(il);
+        using has_qsa_fn = bool (*)(ggml_backend_dev_t);
+        const auto has_qsa = dev ? (has_qsa_fn) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                "ggml_backend_cuda_device_has_qsa") : nullptr;
+        if (has_qsa && has_qsa(dev)) {
+            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                if (ggml_backend_get_device(backend) == dev) { return backend; }
+            }
+        }
+        return nullptr;
+    };
+    ggml_backend_t qsa_backend = want_prefill && !legacy_heads ? find_qsa_backend() : nullptr;
+    const bool layout_prefill = want_prefill && (legacy_heads || qsa_backend);
+    const int64_t strip = layout_prefill && whole_attn ? n_tps : query_strip;
     ggml_tensor * packed_keys=nullptr;
     const char * pack_option=getenv("LLAMA_QSA_PACK_KEYS");
     // strixllama: the sparse prefill kernel reads K and V only through these packed f16 layouts, so a Q8_0 cache is
@@ -2047,11 +2074,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
                 indices_all->nb[1], indices_all->nb[2], indices_all->nb[3], first*indices_all->nb[1]);
 
         const char * direct_env = getenv("LLAMA_QSA_DIRECT_INDICES");
-        const bool direct_indices = prefill_heads_ok && direct_env && atoi(direct_env) != 0 && !qwen4exp_qsa_between_kernels(n_tps) &&
+        // A short final strip still needs its selected-cell mask.
+        const bool direct_indices = (legacy_heads || (layout_prefill && packed_keys && packed_values && n_query >= 128)) &&
+            direct_env && atoi(direct_env) != 0 && !qwen4exp_qsa_between_kernels(n_tps) &&
             n_stream == 1 && cparams.flash_attn && cparams.offload_kqv &&
             hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap;
         ggml_tensor * kq_mask_top_k = kq_mask;
-        if (prefill_heads_ok && !direct_indices) {
+        if (legacy_heads && !direct_indices) {
         // prepare new kq mask - starts filled with -INFINITY
         ggml_tensor * kq_mask_all = ggml_fill(ctx0, kq_mask, -INFINITY);
 
@@ -2098,7 +2127,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         }();
         const int64_t gather_max_t = qwen4exp_gather_max_t();
         // Plain top-k can pad with masked cells. Only block selection marks invalid picks with -1.
-        const bool gather_ok = prefill_heads_ok || (n_tps <= gather_max_t && shared_qsa != qsa_inps.end() && shared_qsa->second->tail_idxs);
+        const bool gather_ok = legacy_heads || (n_tps <= gather_max_t && shared_qsa != qsa_inps.end() && shared_qsa->second->tail_idxs);
         const bool gather = gather_on && gather_ok && n_query <= gather_max_t && n_stream == 1 &&
             cparams.flash_attn && cparams.offload_kqv && hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
             (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_Q8_0) && (v->type == GGML_TYPE_F16 || v->type == GGML_TYPE_Q8_0) &&
@@ -2132,13 +2161,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
             cur->src[5] = indices;
             cur->src[6] = packed_keys;
             cur->src[7] = packed_values;
+            if (qsa_backend) {
+                // Other backends can accept FLASH_ATTN_EXT while ignoring its selected indices.
+                ggml_backend_sched_set_tensor_backend(sched, cur, qsa_backend);
+            }
             ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(indices->ne[0]));
             ggml_flash_attn_ext_set_prec(cur, GGML_PREC_F32);
             res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN, cur, il});
             cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]*cur->ne[3]);
             ggml_build_forward_expand(gf, cur);
         } else {
-            if (!prefill_heads_ok) {
+            if (!legacy_heads) {
                 // Compact selections can contain -1. Keep the causal mask at valid cells only.
                 kq_mask_top_k = ggml_top_k_mask(ctx0, kq_mask, top_k, nullptr, nullptr, nullptr);
             }

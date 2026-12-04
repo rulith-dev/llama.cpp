@@ -8732,6 +8732,11 @@ struct ggml_backend_cuda_device_context {
     int op_offload_min_batch_size;
 };
 
+static bool ggml_backend_cuda_device_has_qsa(ggml_backend_dev_t dev) {
+    const auto * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx->device].cc);
+}
+
 static const char * ggml_backend_cuda_device_get_name(ggml_backend_dev_t dev) {
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
     return ctx->name.c_str();
@@ -9565,6 +9570,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_device_has_qsa") == 0) {
+        return (void *) ggml_backend_cuda_device_has_qsa;
     }
     // strixllama DEV: the side of the in-run A/B (STRIX_AB), for switches outside the backend
     if (strcmp(name, "ggml_backend_cuda_strix_ab") == 0) {
