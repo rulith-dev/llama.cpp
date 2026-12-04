@@ -2532,6 +2532,8 @@ private:
             // IMPORTANT: chat_params is reused across sleeping / resuming states,
             //            never store llama_context/llama_model pointers in chat_params,
             //            as they may be invalidated after sleeping
+            char tokenizer_pre[32] = {};
+            llama_model_meta_val_str(model_tgt, "tokenizer.ggml.pre", tokenizer_pre, sizeof(tokenizer_pre));
             chat_params = {
                 /* use_jinja             */ params_base.use_jinja,
                 /* prefill_assistant     */ params_base.prefill_assistant,
@@ -2545,7 +2547,8 @@ private:
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* media_path            */ params_base.media_path,
-                /* force_pure_content    */ params_base.force_pure_content_parser
+                /* force_pure_content    */ params_base.force_pure_content_parser,
+                /* qwen4_reasoning_effort */ std::string(tokenizer_pre) == "qwen4"
             };
 
             {

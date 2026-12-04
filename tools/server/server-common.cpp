@@ -1714,7 +1714,21 @@ json oaicompat_chat_params_parse(
 
     // merge the template args provided from command line with the args provided in the user request
     auto chat_template_kwargs_object = json_value(body, "chat_template_kwargs", json::object());
+    auto reasoning_effort = json_value(body, "reasoning_effort", std::string());
+    bool disable_by_effort = reasoning_effort == "none";
     inputs.chat_template_kwargs = opt.chat_template_kwargs;
+    if (opt.qwen4_reasoning_effort) {
+        const bool has_thinking = chat_template_kwargs_object.contains("enable_thinking") &&
+                                  chat_template_kwargs_object.at("enable_thinking").is_boolean();
+        const bool thinking_on  = has_thinking &&  chat_template_kwargs_object.at("enable_thinking").get<bool>();
+        const bool thinking_off = has_thinking && !chat_template_kwargs_object.at("enable_thinking").get<bool>();
+        const bool effort_off = disable_by_effort || reasoning_effort == "off";
+        if (effort_off || thinking_off) {
+            // Drop the launch default before applying explicit request kwargs.
+            inputs.chat_template_kwargs.erase("reasoning_effort");
+        }
+        disable_by_effort = effort_off && !thinking_on;
+    }
     for (const auto & item : chat_template_kwargs_object.items()) {
         inputs.chat_template_kwargs[item.key()] = item.value().dump();
     }
@@ -1731,7 +1745,6 @@ json oaicompat_chat_params_parse(
 
     // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
     if (body.contains("reasoning_effort")) {
-        auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
         // strixllama (issue #17): the ends of other APIs' scales, which templates reject with an exception (HTTP 500),
         // become the ends every template with levels has
         if (reasoning_effort == "minimal") {
@@ -1739,9 +1752,11 @@ json oaicompat_chat_params_parse(
         } else if (reasoning_effort == "max") {
             reasoning_effort = "high";
         }
-        if (reasoning_effort == "none") {
+        if (disable_by_effort) {
             inputs.enable_thinking = false;
-            inputs.chat_template_kwargs.erase("reasoning_effort");
+            if (!opt.qwen4_reasoning_effort) {
+                inputs.chat_template_kwargs.erase("reasoning_effort");
+            }
             // strixllama (issue #17): the template reads the kwarg too, and --reasoning on (or a default
             // enable_thinking kwarg) set it to true: the request thought, at the template's default level
             inputs.chat_template_kwargs["enable_thinking"] = "false";
