@@ -386,6 +386,8 @@ struct server_chat_params {
     std::string media_path;
     bool force_pure_content = false;
     bool qwen4_reasoning_effort = false;
+    // the template reads reasoning_effort as [MODEL_SETTINGS] levels low / high / max and has no "off" (Mistral 5)
+    bool model_settings_effort = false;
 };
 
 // used by /completions endpoint

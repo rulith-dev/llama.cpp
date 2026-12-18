@@ -2550,6 +2550,8 @@ private:
                 /* force_pure_content    */ params_base.force_pure_content_parser,
                 /* qwen4_reasoning_effort */ std::string(tokenizer_pre) == "qwen4"
             };
+            chat_params.model_settings_effort =
+                common_chat_templates_source(chat_params.tmpls.get()).find("[MODEL_SETTINGS]") != std::string::npos;
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());

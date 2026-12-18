@@ -1744,7 +1744,17 @@ json oaicompat_chat_params_parse(
     }
 
     // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
-    if (body.contains("reasoning_effort")) {
+    if (opt.model_settings_effort && body.contains("reasoning_effort")) {
+        // Mistral 5: the model always reasons, at low, high or max; the ends of other scales map to the nearest level
+        if (reasoning_effort == "none" || reasoning_effort == "off" || reasoning_effort == "minimal") {
+            reasoning_effort = "low";
+        } else if (reasoning_effort == "medium") {
+            reasoning_effort = "high";
+        }
+        if (!reasoning_effort.empty()) {
+            inputs.chat_template_kwargs["reasoning_effort"] = json(reasoning_effort).dump();
+        }
+    } else if (body.contains("reasoning_effort")) {
         // strixllama (issue #17): the ends of other APIs' scales, which templates reject with an exception (HTTP 500),
         // become the ends every template with levels has
         if (reasoning_effort == "minimal") {
