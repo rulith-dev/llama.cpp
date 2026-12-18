@@ -234,21 +234,74 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
         res->add_input(std::move(idx));
     }
 
-    // the residual is n_stream copies of the embedding, laid out [n_stream, n_embd*n_tokens] so that the static
-    // reads, writes and retentions are small matrix products
+    // the residual is n_stream copies of the embedding. By default it is laid out [n_embd, n_stream, n_tokens] and
+    // read and written by the hyper-connection ops (one pass over the streams each, fused kernels where the backend
+    // has them); NEMO_STREAMS_GEMM=1 keeps the [n_stream, n_embd*n_tokens] layout with the reads, writes and
+    // retentions as K = 3 / K = 1 matrix products
+    static const bool streams_gemm = getenv("NEMO_STREAMS_GEMM") && atoi(getenv("NEMO_STREAMS_GEMM")) != 0;
+    // NEMO_HC_UNFUSED=1: the same layout through plain views, multiplies and adds instead of the hyper-connection ops
+    static const bool hc_unfused = getenv("NEMO_HC_UNFUSED") && atoi(getenv("NEMO_HC_UNFUSED")) != 0;
+    const bool hc_pre  = cparams.fused_dsv4_hc_pre  && !hc_unfused;
+    const bool hc_post = cparams.fused_dsv4_hc_post && !hc_unfused;
     ggml_tensor * x = build_inp_embd(model.tok_embd);
-    ggml_tensor * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
+    ggml_tensor * streams = streams_gemm ?
+        ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1) :
+        ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, x, n_embd, 1, n_tokens), n_embd, n_stream, n_tokens, 1);
+
+    // the static per-stream weights, the same for every token
+    auto per_token = [&](ggml_tensor * w, int64_t n0, int64_t n1) {
+        return ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, w, n0, n1, 1), n0, n1, n_tokens, 1);
+    };
 
     // x = norm(sum_s read[s]*stream[s])
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
-        ggml_tensor * sum = ggml_mul_mat(ctx0, weights, streams);
-        return build_norm(ggml_reshape_2d(ctx0, sum, n_embd, n_tokens), norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * sum = nullptr;
+        if (streams_gemm) {
+            sum = ggml_reshape_2d(ctx0, ggml_mul_mat(ctx0, weights, streams), n_embd, n_tokens);
+        } else {
+            ggml_tensor * w = ggml_reshape_2d(ctx0, per_token(weights, n_stream, 1), n_stream, n_tokens);
+            if (hc_pre) {
+                sum = ggml_dsv4_hc_pre(ctx0, streams, w);
+                res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, sum, std::max(il, 0)});
+            } else {
+                for (int64_t s = 0; s < n_stream; ++s) {
+                    ggml_tensor * xs = ggml_view_2d(ctx0, streams, n_embd, n_tokens, streams->nb[2], s*streams->nb[1]);
+                    ggml_tensor * ws = ggml_view_2d(ctx0, w, 1, n_tokens, w->nb[1], s*w->nb[0]);
+                    ggml_tensor * cur = ggml_mul(ctx0, xs, ws);
+                    sum = sum ? ggml_add(ctx0, sum, cur) : cur;
+                }
+            }
+        }
+        return build_norm(sum, norm, nullptr, LLM_NORM_RMS, il);
     };
     // stream[s] = retention[s]*stream[s] + write[s]*update (mix is diag(retention))
-    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update) {
-        ggml_tensor * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
-        ggml_tensor * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
-        streams = ggml_add(ctx0, ggml_mul_mat(ctx0, mix, streams), ggml_mul_mat(ctx0, w, u));
+    auto write = [&](ggml_tensor * mix, ggml_tensor * weights, ggml_tensor * update, int il) {
+        if (streams_gemm) {
+            ggml_tensor * w = ggml_reshape_2d(ctx0, weights, 1, n_stream);
+            ggml_tensor * u = ggml_reshape_2d(ctx0, update, 1, n_embd*n_tokens);
+            streams = ggml_add(ctx0, ggml_mul_mat(ctx0, mix, streams), ggml_mul_mat(ctx0, w, u));
+            return;
+        }
+        // mix[src, dst] (rows of the 3x3 matrix are the sources) -> comb[dst, src] as the hyper-connection ops take it
+        ggml_tensor * post = ggml_reshape_2d(ctx0, per_token(weights, n_stream, 1), n_stream, n_tokens);
+        ggml_tensor * comb = per_token(ggml_cont(ctx0, ggml_transpose(ctx0, mix)), n_stream, n_stream);
+        if (hc_post) {
+            streams = ggml_dsv4_hc_post(ctx0, update, streams, post, comb);
+            res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, streams, il});
+            return;
+        }
+        ggml_tensor * out = nullptr;
+        for (int64_t dst = 0; dst < n_stream; ++dst) {
+            ggml_tensor * cur = ggml_mul(ctx0, update, ggml_view_2d(ctx0, post, 1, n_tokens, post->nb[1], dst*post->nb[0]));
+            for (int64_t src = 0; src < n_stream; ++src) {
+                ggml_tensor * rs = ggml_view_2d(ctx0, streams, n_embd, n_tokens, streams->nb[2], src*streams->nb[1]);
+                ggml_tensor * cs = ggml_view_2d(ctx0, comb, 1, n_tokens, comb->nb[2], dst*comb->nb[0] + src*comb->nb[1]);
+                cur = ggml_add(ctx0, cur, ggml_mul(ctx0, rs, cs));
+            }
+            cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+            out = out ? ggml_concat(ctx0, out, cur, 1) : cur;
+        }
+        streams = out;
     };
 
     for (int il = 0; il < n_layer; ++il) {
@@ -268,7 +321,7 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
             cur = build_mqa(inp, cur, il);
         }
         cb(cur, "mixer_out", il);
-        write(l.hc_attn_mix, l.hc_attn_write, cur);
+        write(l.hc_attn_mix, l.hc_attn_write, cur, il);
 
         if (l.ffn_norm) {
             cur = read(l.hc_ffn_read, l.ffn_norm, il);
@@ -284,12 +337,13 @@ llama_model_nemochonk::graph::graph(const llama_model & model, const llm_graph_p
                         LLM_FFN_RELU_SQR, LLM_FFN_PAR, il);
             }
             cb(cur, "ffn_out", il);
-            write(l.hc_ffn_mix, l.hc_ffn_write, cur);
+            write(l.hc_ffn_mix, l.hc_ffn_write, cur, il);
         }
         cb(streams, "l_out", il);
     }
 
-    x = read(model.hc_head_read, model.output_norm, -1);
+    x = read(model.hc_head_read, model.output_norm, n_layer - 1);
+    cb(x, "result_norm_in", -1);
 
     if (crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
