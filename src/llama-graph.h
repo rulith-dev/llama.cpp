@@ -1339,7 +1339,8 @@ struct llm_graph_context {
             ggml_tensor * sinks, // [n_head_q]
             ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * kq_mask = nullptr) const; // replaces the input's mask (e.g. a sparse selection)
 
     llm_graph_input_attn_k  * build_attn_inp_k() const;
 
@@ -1385,6 +1386,13 @@ struct llm_graph_context {
             ggml_tensor * score,   // [n_pick, n_tokens], can be null
             ggml_tensor * blocks,  // [n_blk, n_pick], can be null
             ggml_tensor * extra,   // [n_extra, n_tokens], can be null
+                    int   il) const;
+
+    // kq_mask with only the top_k cells of each row left visible (the rest -inf)
+    ggml_tensor * build_top_k_mask(
+            ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
+            ggml_tensor * top_k,   // [n_top, n_tokens/n_stream, 1, n_stream]
+             const char * name,
                     int   il) const;
 
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
