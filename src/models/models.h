@@ -1548,6 +1548,27 @@ struct llama_model_mistral4 : public llama_model_deepseek2 {
 };
 
 
+struct llama_model_nemochonk : public llama_model_base {
+    llama_model_nemochonk(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+
+    struct graph : public llm_build_delta_net_base {
+        graph(const llama_model & model, const llm_graph_params & params);
+
+        const llama_model & model;
+
+    private:
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * shortcut, int il);
+
+        ggml_tensor * idx_k_idxs = nullptr; // cells of the indexer keys written by this ubatch
+    };
+};
+
 struct llama_model_chatglm : public llama_model_base {
     llama_model_chatglm(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;

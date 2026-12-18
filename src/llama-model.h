@@ -605,6 +605,8 @@ struct llama_layer {
     struct ggml_tensor * indexer_proj     = nullptr;
     struct ggml_tensor * indexer_attn_k   = nullptr;
     struct ggml_tensor * indexer_attn_q_b = nullptr; // note: for lora a/b, not bias
+    struct ggml_tensor * indexer_q_norm   = nullptr; // nemochonk: LayerNorm of the indexer query input
+    struct ggml_tensor * indexer_q_norm_b = nullptr;
 
     // glm5-next k-pool indexer
     struct ggml_tensor * indexer_kpool_gate = nullptr;
@@ -615,6 +617,15 @@ struct llama_layer {
     struct ggml_tensor * index_k_proj = nullptr;
     struct ggml_tensor * index_q_norm = nullptr;
     struct ggml_tensor * index_k_norm = nullptr;
+
+    // nemochonk static stream reads, writes and retention
+    struct ggml_tensor * hc_attn_read  = nullptr;
+    struct ggml_tensor * hc_attn_write = nullptr;
+    struct ggml_tensor * hc_attn_mix   = nullptr;
+    struct ggml_tensor * hc_ffn_read   = nullptr;
+    struct ggml_tensor * hc_ffn_write  = nullptr;
+    struct ggml_tensor * hc_ffn_mix    = nullptr;
+    struct ggml_tensor * hc_moe_read   = nullptr;
 
     struct ggml_tensor * hc_attn_norm   = nullptr;
     struct ggml_tensor * hc_attn_down   = nullptr;
@@ -765,6 +776,7 @@ struct llama_model {
     struct ggml_tensor * hc_head_fn    = nullptr;
     struct ggml_tensor * hc_head_base  = nullptr;
     struct ggml_tensor * hc_head_scale = nullptr;
+    struct ggml_tensor * hc_head_read  = nullptr; // nemochonk
 
     // classifier
     struct ggml_tensor * cls       = nullptr;

@@ -109,7 +109,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
         std::map<ggml_backend_buffer_type_t, ggml_context *> ctx_map;
         for (uint32_t il = 0; il < n_layer; ++il) {
-            if (!filter_idx(il)) {
+            // token-granular indexers (ratio 0, e.g. nemochonk DSA) build no block keys
+            if (ratio == 0 || !filter_idx(il)) {
                 continue;
             }
             ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
