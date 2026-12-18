@@ -809,6 +809,9 @@ struct clip_image_f32 {
         }
     }
 
+    // cv2.resize(..., interpolation=cv2.INTER_CUBIC) of the u8 image on float32 pixels (no antialiasing, no clipping)
+    void resize_bicubic_opencv(const clip_image_u8 & img, clip_image_size size);
+
     size_t n_elements() const {
         return n_pixels() * 3;
     }
