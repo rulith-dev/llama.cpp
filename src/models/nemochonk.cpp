@@ -377,7 +377,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, 
 
     GGML_ASSERT(ubatch.equal_seqs() && t*s == n_tokens);
     // the state snapshots for a rollback would be taken per update, not per token
-    GGML_ASSERT(cparams.n_rs_seq == 0 && "NemoChonk has no recurrent rollback yet");
+    if (cparams.n_rs_seq != 0) {
+        throw std::runtime_error("NemoChonk has no recurrent state rollback yet");
+    }
 
     // q | k (update-major) | v (update-major), then one causal depthwise convolution and SiLU over all of them
     ggml_tensor * qkv = ggml_concat(ctx0, build_lora_mm(l.wq, x), build_lora_mm(l.wk, x), 0);
