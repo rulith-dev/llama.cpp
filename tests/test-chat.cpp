@@ -2609,6 +2609,43 @@ static void test_template_output_peg_parsers(bool detailed_debug) {
     }
 
     {
+        // Mistral 5 (NemoChonk): [THINK] reasoning and [TOOL_CALLS]name[ARGS]{json} calls, as Ministral 3
+        auto tst = peg_tester("models/templates/mistralai-NemoChonk.jinja", detailed_debug);
+
+        tst.test("Hello, world!\nWhat's up?").expect(message_assist).expect_reconstruction().run();
+
+        tst.test("[THINK]I'm\nthinking[/THINK]Hello, world!\nWhat's up?")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .expect(message_assist_thoughts)
+            .expect_reconstruction()
+            .run();
+
+        tst.test("[THINK]I'm\nthinking[/THINK]Hello, world!\nWhat's up?")
+            .expect_content("[THINK]I'm\nthinking[/THINK]Hello, world!\nWhat's up?")
+            .run();
+
+        tst.test(
+               "[THINK]I'm\nthinking[/THINK]"
+               R"([TOOL_CALLS]special_function[ARGS]{"arg1":1})")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .tools({ special_function_tool })
+            .expect(message_assist_call_thoughts)
+            .run();
+
+        tst.test(R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})"
+                 R"([TOOL_CALLS]special_function_with_opt[ARGS]{"arg1": 1, "arg2": 2})")
+            .reasoning_format(COMMON_REASONING_FORMAT_DEEPSEEK)
+            .parallel_tool_calls(true)
+            .tools({ special_function_tool, special_function_tool_with_optional_param })
+            .expect_tool_calls({
+                { "special_function", R"({"arg1": 1})", {} },
+                { "special_function_with_opt", R"({"arg1": 1, "arg2": 2})", {} },
+            })
+            .expect_reconstruction()
+            .run();
+    }
+
+    {
         // Ministral-3-14B-Reasoning-2512
         auto tst = peg_tester("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja", detailed_debug);
 
@@ -7452,6 +7489,34 @@ static void test_template_generation_prompt() {
         check(tmpls, basic(),                  "<｜Assistant｜><think>");
         check(tmpls, continuation_content(),   "<｜Assistant｜><think>I'm thinking</think>Hello, ");
         check(tmpls, continuation_reasoning(), "<｜Assistant｜><think>I'm");
+    }
+
+    {
+        // Mistral 5 (NemoChonk): reasoning_effort becomes [MODEL_SETTINGS] before the first [INST], tools go in
+        // [AVAILABLE_TOOLS], a prior call and its result render in the model's own syntax
+        auto tmpls = read_templates("models/templates/mistralai-NemoChonk.jinja");
+        common_chat_templates_inputs inputs;
+        inputs.messages = { message_user };
+        auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        assert_contains(params.prompt.str(), R"([MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST])");
+        for (const char * effort : { "low", "max" }) {
+            auto effort_inputs = inputs;
+            effort_inputs.chat_template_kwargs["reasoning_effort"] = std::string("\"") + effort + "\"";
+            auto effort_params = common_chat_templates_apply(tmpls.get(), effort_inputs);
+            assert_contains(effort_params.prompt.str(),
+                std::string(R"([MODEL_SETTINGS]{"reasoning_effort": ")") + effort + R"("}[/MODEL_SETTINGS])");
+        }
+        auto tool_inputs = inputs;
+        tool_inputs.tools = { special_function_tool };
+        common_chat_msg tool_result;
+        tool_result.role      = "tool";
+        tool_result.tool_name = "special_function";
+        tool_result.content   = "{\"r\":\"ok\"}";
+        tool_inputs.messages = { message_user, message_assist_call, tool_result };
+        auto tool_params = common_chat_templates_apply(tmpls.get(), tool_inputs);
+        assert_contains(tool_params.prompt.str(), R"([AVAILABLE_TOOLS][{"type": "function", "function": {"name": "special_function")");
+        assert_contains(tool_params.prompt.str(), R"([TOOL_CALLS]special_function[ARGS]{"arg1": 1})");
+        assert_contains(tool_params.prompt.str(), R"([TOOL_RESULTS]{"r":"ok"}[/TOOL_RESULTS])");
     }
 
     const std::string deepseek_v4_reasoning_effort_max = "Reasoning Effort: Absolute maximum";
