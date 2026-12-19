@@ -100,6 +100,7 @@ struct clip_graph {
     ggml_tensor * build_inp();
 
     ggml_tensor * build_inp_raw(int channels = 3);
+    ggml_tensor * build_inp_with_temporal_merge();
 
     // f16 if flash attn is enabled, set it with set_input_attn_mask()
     // idx is only needed when the graph has more than one mask

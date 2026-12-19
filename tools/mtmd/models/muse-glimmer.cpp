@@ -12,10 +12,14 @@
 //   muse_glimmer_ds_perm  [n_tok] i32         : pixel-shuffle gather (original order)
 //   attn_mask             [n_tok, n_tok] f32 (f16 with flash attn) : block-diagonal window mask (sparse layers)
 ggml_cgraph * clip_graph_muse_glimmer::build() {
+    GGML_ASSERT(n_batch == 1 || n_batch == 2);
     const int ds = hparams.n_merge;              // downsample factor (2)
     const int sf = hparams.muse_glimmer_sparse_factor;   // 4
+    const int pf = img_batch->is_video ? hparams.video_pool_factor : 1;
+    GGML_ASSERT(n_patches_x % (ds * pf) == 0 && n_patches_y % (ds * pf) == 0);
     const int n_tok     = n_patches;
-    const int n_out     = (n_patches_x / ds) * (n_patches_y / ds);
+    const int n_pooled  = n_patches / (pf * pf);
+    const int n_out     = n_pooled / (ds * ds);
     const float rope_base = hparams.rope_theta;  // 10000
 
     auto inp_i32 = [&](const char * name, int64_t n) {
@@ -29,13 +33,39 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
     ggml_tensor * pos_h    = inp_i32("muse_glimmer_pos_h",    n_tok);
     ggml_tensor * sp_perm  = inp_i32("muse_glimmer_sp_perm",  n_tok);
     ggml_tensor * inv_perm = inp_i32("muse_glimmer_inv_perm", n_tok);
-    ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_tok);
+    ggml_tensor * ds_perm  = inp_i32("muse_glimmer_ds_perm",  n_pooled);
 
     ggml_tensor * sp_mask = build_inp_attn_mask(n_tok, n_tok);
 
-    // patchify via build_inp (conv2d over raw pixels) + bilinear-resized learned pos-emb
-    ggml_tensor * x = build_inp();                                                     // [n_embd, n_tok, 1]
-    x = ggml_add(ctx0, x, resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
+    const int n_per_side = (int) std::sqrt(model.position_embeddings->ne[1]);
+    const bool swap_pos_wh = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER;
+    const int pos_w_out = swap_pos_wh ? n_patches_y : n_patches_x;
+    const int pos_h_out = swap_pos_wh ? n_patches_x : n_patches_y;
+    ggml_tensor * pos_embd = ggml_reshape_3d(ctx0, model.position_embeddings, n_embd, n_per_side, n_per_side);
+    pos_embd = ggml_permute(ctx0, pos_embd, 2, 0, 1, 3);
+    pos_embd = ggml_interpolate(ctx0, pos_embd, pos_w_out, pos_h_out, n_embd, 1, GGML_SCALE_MODE_BILINEAR);
+    pos_embd = ggml_permute(ctx0, pos_embd, 1, 2, 0, 3);
+    pos_embd = ggml_cont_2d(ctx0, pos_embd, n_embd, n_tok);
+
+    ggml_tensor * x = nullptr;
+    if (model.patch_embeddings_1 != nullptr) {
+        x = build_inp_with_temporal_merge();
+    } else if (n_batch == 2) {
+        ggml_tensor * inp_raw = build_inp_raw();
+        const size_t nb1 = inp_raw->nb[1];
+        const size_t nb2 = inp_raw->nb[2];
+        ggml_tensor * inp_0 = ggml_view_3d(ctx0, inp_raw, img.nx(), img.ny(), 3, nb1, nb2, 0);
+        ggml_tensor * inp_1 = ggml_view_3d(ctx0, inp_raw, img.nx(), img.ny(), 3, nb1, nb2, nb2 * 3);
+        ggml_tensor * inp_avg = ggml_scale(ctx0, ggml_add(ctx0, inp_0, inp_1), 0.5f);
+        x = ggml_conv_2d(ctx0, model.patch_embeddings_0, inp_avg, patch_size, patch_size, 0, 0, 1, 1);
+    }
+    if (x != nullptr) {
+        x = ggml_reshape_2d(ctx0, x, n_tok, n_embd);
+        x = ggml_cont(ctx0, ggml_transpose(ctx0, x));
+    } else {
+        x = build_inp();
+    }
+    x = ggml_add(ctx0, x, pos_embd);
     cb(x, "after_posemb", -1);
 
     // group patches into pgrid x pgrid windows (sparse attention order)
@@ -63,6 +93,15 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
     // un-permute back to original grid order
     x = ggml_get_rows(ctx0, x, inv_perm);
     cb(x, "after_inv_perm", -1);
+
+    if (pf > 1) {
+        x = ggml_reshape_3d(ctx0, x, n_embd, n_patches_x, n_patches_y);
+        x = ggml_cont(ctx0, ggml_permute(ctx0, x, 2, 0, 1, 3));
+        x = ggml_pool_2d(ctx0, x, GGML_OP_POOL_AVG, pf, pf, pf, pf, 0, 0);
+        x = ggml_permute(ctx0, x, 1, 2, 0, 3);
+        x = ggml_cont_2d(ctx0, x, n_embd, n_pooled);
+        cb(x, "after_video_pool", -1);
+    }
 
     // pixel-shuffle downsample: gather f*f spatial neighbors then concat channel-outer.
     // out[c*(ds*ds)+s, o] = x[ds_perm gathered][o*(ds*ds)+s, c]

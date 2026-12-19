@@ -1018,6 +1018,7 @@ static std::unique_ptr<clip_graph> clip_get_graph_builder(clip_ctx * ctx, const 
                 builder = std::make_unique<clip_graph_minimax_m3>(ctx, img);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 builder = std::make_unique<clip_graph_muse_glimmer>(ctx, img);
             } break;
@@ -1863,6 +1864,7 @@ struct clip_model_loader {
                         hparams.warmup_audio_size = hparams.audio_samples_per_token();
                     } break;
                 case PROJECTOR_TYPE_MUSE_GLIMMER:
+                case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                     {
                         hparams.n_merge = 2; // pixel-shuffle downsample after the ViT
                         hparams.image_resize_algo = RESIZE_ALGO_LANCZOS;
@@ -1870,8 +1872,14 @@ struct clip_model_loader {
                         hparams.muse_glimmer_patch_temporal = 2;
                         hparams.muse_glimmer_sparse_factor  = 4; // 3 sparse layers + 1 global, repeating
                         get_u32(KEY_SPATIAL_MERGE_SIZE,  hparams.n_merge,             false);
-                        hparams.set_limit_image_tokens(1, 4096);
-                        hparams.set_warmup_n_tokens(32*32);
+                        const bool is_1_5 = model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+                        hparams.video_pool_factor      = is_1_5 ? 2 : 1;
+                        hparams.video_max_frame_tokens = is_1_5 ? 256 : 144;
+                        hparams.video_max_frames       = is_1_5 ? 600 : 96;
+                        hparams.set_limit_image_tokens(1, 32*32);
+                        const int stride = hparams.patch_size * hparams.n_merge;
+                        const int max_tokens = hparams.image_max_pixels / (stride * stride);
+                        hparams.warmup_image_size = (int) std::ceil(std::sqrt((double) max_tokens)) * stride;
                     } break;
                 case PROJECTOR_TYPE_MIMOVL:
                     {
@@ -2762,6 +2770,7 @@ struct clip_model_loader {
                     model.mm_fc_b   = get_tensor(string_format(TN_MM_AUDIO_FC, "bias"));
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     // 3-linear MLP: fc -> erf-GELU -> proj -> erf-GELU -> vision_proj (into LLM residual dim)
                     model.mm_0_w = get_tensor(string_format(TN_LLAVA_PROJ, 0, "weight"));
@@ -3954,6 +3963,9 @@ struct clip_model_loader {
         if (ctx_clip.model.modality == CLIP_MODALITY_VISION) {
             const int sz = hparams.warmup_image_size;
             img.set_size({sz, sz}, false, false);
+            if (ctx_clip.model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+                batch.entries.push_back(img);
+            }
             LOG_INF("%s: warmup with image size = %d x %d\n", __func__, sz, sz);
         } else {
             // GEMMA4UA uses n_mel_bins as a raw-waveform frame size (640), not a mel-bin count,
@@ -4334,9 +4346,9 @@ const char * clip_patch_merge_type(const struct clip_ctx * ctx) {
     return ctx->model.hparams.mm_patch_merge_type == PATCH_MERGE_SPATIAL_UNPAD ? "spatial_unpad" : "flat";
 }
 
-int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
+int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img, bool is_video) {
     const auto & params = ctx->model.hparams;
-    const int n_total = clip_n_output_tokens(ctx, img);
+    const int n_total = clip_n_output_tokens(ctx, img, is_video);
     const auto & proj = ctx->proj_type();
     switch (proj) {
         case PROJECTOR_TYPE_QWEN2VL:
@@ -4351,8 +4363,10 @@ int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
             return (img->nx() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            return img->nx() / (params.patch_size * params.n_merge * (is_video ? params.video_pool_factor : 1));
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
@@ -4366,7 +4380,7 @@ int clip_n_output_tokens_x(const clip_ctx * ctx, const clip_image_f32 * img) {
     return n_total;
 }
 
-int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
+int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img, bool is_video) {
     const auto & params = ctx->model.hparams;
     const auto & proj = ctx->proj_type();
     switch (proj) {
@@ -4382,8 +4396,10 @@ int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_PADDLEOCR:
         case PROJECTOR_TYPE_HUNYUANVL:
         case PROJECTOR_TYPE_YOUTUVL:
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
             return (img->ny() / params.patch_size) / 2;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            return img->ny() / (params.patch_size * params.n_merge * (is_video ? params.video_pool_factor : 1));
         case PROJECTOR_TYPE_STEP3VL:
         case PROJECTOR_TYPE_MINICPMV4_6:
         case PROJECTOR_TYPE_MINICPMV4_7:
@@ -4394,7 +4410,7 @@ int clip_n_output_tokens_y(const clip_ctx * ctx, const clip_image_f32 * img) {
     return 1;
 }
 
-int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
+int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img, bool is_video) {
     const auto & params = ctx->model.hparams;
 
     // for models with fixed size image, the input image is already pre-processed and resized to square
@@ -4467,12 +4483,17 @@ int clip_n_output_tokens(const clip_ctx * ctx, const clip_image_f32 * img) {
         case PROJECTOR_TYPE_GLM4V:
         case PROJECTOR_TYPE_GLM5V:
         case PROJECTOR_TYPE_YOUTUVL:
-        case PROJECTOR_TYPE_MUSE_GLIMMER:
             {
                 // dynamic size (2 conv, so double patch size)
                 int x_patch = img->nx() / (params.patch_size * 2);
                 int y_patch = img->ny() / (params.patch_size * 2);
                 n_patches = x_patch * y_patch;
+            } break;
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            {
+                const int stride = params.patch_size * params.n_merge * (is_video ? params.video_pool_factor : 1);
+                n_patches = (img->nx() / stride) * (img->ny() / stride);
             } break;
         case PROJECTOR_TYPE_STEP3VL:
             {
@@ -5066,6 +5087,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
                 set_input_f32("inp_stem_tail", tail);
             } break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             {
                 const int grid_w = pos_w;            // image_size_width  / patch_size
                 const int grid_h = pos_h;            // image_size_height / patch_size
@@ -5120,13 +5142,15 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
                 }
                 set_input_attn_mask(sp_mask);
 
-                // pixel-shuffle gather (original order): f*f spatial neighbours grouped
-                std::vector<int32_t> dsp; dsp.reserve(n_tok);
-                for (int oy = 0; oy < grid_h / f; oy++)
-                    for (int ox = 0; ox < grid_w / f; ox++)
+                const int pf = imgs.is_video ? hparams.video_pool_factor : 1;
+                const int pooled_w = grid_w / pf;
+                const int pooled_h = grid_h / pf;
+                std::vector<int32_t> dsp; dsp.reserve((size_t) pooled_w * pooled_h);
+                for (int oy = 0; oy < pooled_h / f; oy++)
+                    for (int ox = 0; ox < pooled_w / f; ox++)
                         for (int ry = 0; ry < f; ry++)
                             for (int rx = 0; rx < f; rx++)
-                                dsp.push_back((oy * f + ry) * grid_w + (ox * f + rx));
+                                dsp.push_back((oy * f + ry) * pooled_w + (ox * f + rx));
                 set_input_i32("muse_glimmer_ds_perm", dsp);
             } break;
         case PROJECTOR_TYPE_MINICPMV:
@@ -6267,7 +6291,7 @@ bool clip_encode(struct clip_ctx * ctx, struct clip_encode_params * params) {
     if (embeddings != nullptr) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
-        const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0]);
+        const int expected_n_tokens_out = clip_n_output_tokens(ctx, &imgs.entries[0], imgs.is_video);
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");
@@ -6451,6 +6475,7 @@ int clip_n_mmproj_embd(const struct clip_ctx * ctx) {
         case PROJECTOR_TYPE_MINIMAX_M3:
             return ctx->model.mm_merger_fc2_b->ne[0];
         case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
             return ctx->model.mm_2_w->ne[1];
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
@@ -6563,6 +6588,9 @@ bool clip_support_batch(const struct clip_ctx * ctx) {
 // this logic should be refactored in near future to distinctly handle "merge frames" and "batching"
 int clip_model_n_temporal_merge(const struct clip_ctx * ctx) {
     switch (ctx->proj_type()) {
+        case PROJECTOR_TYPE_MUSE_GLIMMER:
+        case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
+            return ctx->model.hparams.muse_glimmer_patch_temporal;
         case PROJECTOR_TYPE_QWEN2VL:
         case PROJECTOR_TYPE_QWEN25VL:
         case PROJECTOR_TYPE_QWEN3VL:

@@ -759,6 +759,7 @@ struct mtmd_context {
                     image_preproc = std::make_unique<mtmd_image_preprocessor_dyn_size>(ctx_v);
                 } break;
             case PROJECTOR_TYPE_MUSE_GLIMMER:
+            case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
                 {
                     img_beg = "<|image_start|>";
                     img_end = "<|image_end|>";
@@ -1446,7 +1447,11 @@ struct mtmd_tokenizer {
                 return 2;
             }
 
-            if (!ctx->img_beg.empty()) {
+            const bool is_video = bitmaps[0]->mergeable;
+            const bool is_glimmer = ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER ||
+                                    ctx->proj_type_v() == PROJECTOR_TYPE_MUSE_GLIMMER_1_5;
+            const bool emit_img_markers = !(is_glimmer && is_video);
+            if (emit_img_markers && !ctx->img_beg.empty()) {
                 add_text(ctx->img_beg, true); // add image begin token
             }
 
@@ -1472,7 +1477,9 @@ struct mtmd_tokenizer {
                 img_u8.cpy_buf(bmp->get_ro_buf());
 
                 // preprocess image
-                mtmd_image_preproc_out tmp_preproc_out = ctx->image_preproc->preprocess(img_u8);
+                mtmd_image_preproc_out tmp_preproc_out = is_video
+                    ? ctx->image_preproc->preprocess_video_frame(img_u8)
+                    : ctx->image_preproc->preprocess(img_u8);
 
                 // move entries and grid dimensions to the "global" preproc_out
                 for (auto & entry : tmp_preproc_out.entries) {
@@ -1600,7 +1607,7 @@ struct mtmd_tokenizer {
 
                 size_t n_tokens = 0;
                 for (auto & e : preproc_out.entries) {
-                    n_tokens += clip_n_output_tokens(ctx->ctx_v, &e);
+                    n_tokens += clip_n_output_tokens(ctx->ctx_v, &e, is_video);
                     if (clip_model_n_temporal_merge(ctx->ctx_v) == 2) {
                         // [QWEN_VIDEO] pair input is merged to the same embd, so only count as one image
                         break;
@@ -1614,8 +1621,8 @@ struct mtmd_tokenizer {
 
                 if (mtmd_decode_use_mrope(ctx)) {
                     // for Qwen2VL, we need this information for M-RoPE decoding positions
-                    image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &preproc_out.entries[0]);
-                    image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &preproc_out.entries[0]);
+                    image_tokens->nx = clip_n_output_tokens_x(ctx->ctx_v, &preproc_out.entries[0], is_video);
+                    image_tokens->ny = clip_n_output_tokens_y(ctx->ctx_v, &preproc_out.entries[0], is_video);
                 } else {
                     // other models, we only need the total number of tokens
                     image_tokens->nx = n_tokens;
@@ -1658,7 +1665,7 @@ struct mtmd_tokenizer {
                 cur.entries.emplace_back(std::move(chunk));
             }
 
-            if (!ctx->img_end.empty()) {
+            if (emit_img_markers && !ctx->img_end.empty()) {
                 add_text(ctx->img_end, true); // add image end token
             }
 
@@ -2424,6 +2431,25 @@ bool mtmd_decode_use_mrope(const mtmd_context * ctx) {
 
 bool mtmd_support_vision(const mtmd_context * ctx) {
     return ctx->ctx_v != nullptr;
+}
+
+mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx, int32_t src_width, int32_t src_height,
+                                        int32_t src_n_frames, float src_fps) {
+    GGML_UNUSED(src_width);
+    GGML_UNUSED(src_height);
+    mtmd_video_config cfg = {};
+    if (!ctx || !ctx->ctx_v || (ctx->proj_type_v() != PROJECTOR_TYPE_MUSE_GLIMMER &&
+                               ctx->proj_type_v() != PROJECTOR_TYPE_MUSE_GLIMMER_1_5)) {
+        return cfg;
+    }
+    cfg.tmpl = MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER;
+    cfg.fps = 2.0f;
+    if (src_n_frames > 0 && src_fps > 0.0f) {
+        const int32_t max_frames = clip_get_hparams(ctx->ctx_v)->video_max_frames;
+        const int32_t count = (int32_t) std::min((double) std::min(max_frames, src_n_frames), (double) src_n_frames * cfg.fps / src_fps);
+        cfg.n_frames = std::max(2, (count / 2) * 2);
+    }
+    return cfg;
 }
 
 bool mtmd_support_audio(const mtmd_context * ctx) {

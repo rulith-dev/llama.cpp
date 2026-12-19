@@ -611,12 +611,22 @@ struct mtmd_helper_video {
     std::vector<uint8_t> frame_buf;
     std::string pending_text; // text queued to be returned before the next frame
     bool        start_emitted = false;
+    bool glimmer = false;
+    float src_fps = 0.0f;
+    std::vector<int32_t> frame_indices;
+    mtmd_bitmap * pending_frame = nullptr;
+
+    ~mtmd_helper_video() {
+        if (pending_frame) {
+            mtmd_bitmap_free(pending_frame);
+        }
+    }
 
     bool is_buf_input() const {
         return !input_buf.empty();
     }
 
-    bool probe(float fps_target_arg) {
+    bool probe(float fps_target_arg, bool still = false) {
         const char * input_arg = is_buf_input() ? "pipe:0" : path.c_str();
         const char * cmd[] = {
             ffprobe_bin.c_str(),
@@ -693,6 +703,22 @@ struct mtmd_helper_video {
         LOG_DBG("%s: %ux%u fps=%.2f duration=%.2fs n_frames=%d\n",
                 __func__, width, height, fps_target, duration, info.n_frames);
         info.n_frames = duration > 0.0f ? (int32_t)(duration * fps_target + 0.5f) : -1;
+        const auto cfg = mtmd_get_video_config(mctx, width, height, n_frames_orig, orig_fps);
+        if (!still && cfg.tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+            glimmer = true;
+            prompt_start.clear();
+            timestamp_interval_ms = 0;
+            src_fps = orig_fps;
+            fps_target = info.fps = cfg.fps;
+            info.n_frames = cfg.n_frames > 0 ? cfg.n_frames : -1;
+            if (cfg.n_frames > 0) {
+                const double step = (double) (n_frames_orig - 1) / (cfg.n_frames - 1);
+                for (int32_t index = 0; index < cfg.n_frames; ++index) {
+                    frame_indices.push_back((int32_t) (index * step));
+                }
+                info.fps = cfg.n_frames * orig_fps / n_frames_orig;
+            }
+        }
         frame_buf.resize((size_t)width * height * 3);
         return true;
     }
@@ -729,7 +755,20 @@ struct mtmd_helper_video {
             cmd.push_back(seek_buf);
         }
 
-        if (fps_target > 0.0f) {
+        std::string select_filter;
+        if (!frame_indices.empty()) {
+            select_filter = "select=";
+            for (size_t index = 0; index < frame_indices.size(); ++index) {
+                if (index > 0) {
+                    select_filter += "+";
+                }
+                select_filter += "eq(n\\," + std::to_string(frame_indices[index]) + ")";
+            }
+            cmd.push_back("-vf");
+            cmd.push_back(select_filter.c_str());
+            cmd.push_back("-vsync");
+            cmd.push_back("0");
+        } else if (fps_target > 0.0f) {
             snprintf(fps_buf, sizeof(fps_buf), "fps=%.6f", fps_target);
             cmd.push_back("-vf");
             cmd.push_back(fps_buf);
@@ -808,6 +847,12 @@ struct mtmd_helper_video {
         *out_bitmap = nullptr;
         *out_text   = nullptr;
 
+        if (pending_frame) {
+            *out_bitmap = pending_frame;
+            pending_frame = nullptr;
+            return 0;
+        }
+
         if (!pending_text.empty()) {
             *out_text = mtmd_strdup(pending_text);
             pending_text.clear();
@@ -830,6 +875,24 @@ struct mtmd_helper_video {
         }
 
         mtmd_bitmap * frame = read_next_frame();
+        if (glimmer) {
+            if (!frame) {
+                if (current_frame == 0) {
+                    return -2;
+                }
+                *out_text = mtmd_strdup("<|vid_end|>");
+                return *out_text ? 0 : -2;
+            }
+            const size_t index = current_frame - 1;
+            if (index % 2 == 0) {
+                const double seconds = index < frame_indices.size() ? (double) frame_indices[index] / src_fps : (double) index / info.fps;
+                char stamp[64];
+                snprintf(stamp, sizeof(stamp), "%sTime: %.1fs", index == 0 ? "<|vid_start|>" : "<|vid_frame_separator|>", seconds);
+                pending_frame = frame;
+                *out_text = mtmd_strdup(stamp);
+                return *out_text ? 0 : -2;
+            }
+        }
         if (!frame) return -1;
         *out_bitmap = frame;
 
@@ -910,7 +973,7 @@ static mtmd_bitmap * decode_webp_with_ffmpeg(const mtmd_context * mctx, const un
     vctx.input_buf.assign(buf, buf + len);
     vctx.ffmpeg_bin  = video_resolve_bin(params.ffmpeg_bin_dir, "ffmpeg");
     vctx.ffprobe_bin = video_resolve_bin(params.ffmpeg_bin_dir, "ffprobe");
-    if (!vctx.probe(0.0f)) {
+    if (!vctx.probe(0.0f, true)) {
         return nullptr;
     }
     if (placeholder) {

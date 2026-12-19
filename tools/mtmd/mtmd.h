@@ -149,6 +149,23 @@ MTMD_API bool mtmd_decode_use_mrope(const mtmd_context * ctx);
 // whether the current model supports vision input
 MTMD_API bool mtmd_support_vision(const mtmd_context * ctx);
 
+enum mtmd_video_template {
+    MTMD_VIDEO_TEMPLATE_DEFAULT,
+    MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER = 4,
+};
+
+struct mtmd_video_config {
+    enum mtmd_video_template tmpl;
+    float fps;
+    int32_t n_frames;
+    int32_t frame_width;
+    int32_t frame_height;
+};
+
+MTMD_API struct mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
+                                                        int32_t src_width, int32_t src_height,
+                                                        int32_t src_n_frames, float src_fps);
+
 // whether the current model supports audio input
 MTMD_API bool mtmd_support_audio(const mtmd_context * ctx);
 
