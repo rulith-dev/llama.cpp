@@ -3525,6 +3525,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
                     const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_NEMOCHONK);
+                    if (arch == LLM_ARCH_NEMOCHONK && cparams.n_rs_seq > 0 && cparams.n_ubatch <= int64_t(cparams.n_rs_seq) + 1) {
+                        throw std::runtime_error("NemoChonk rollback requires n_ubatch > n_rs_seq + 1");
+                    }
                     if (arch == LLM_ARCH_FALCON_H1) {
                         filter_attn = [&](uint32_t) { return true; };
                         filter_recr = [&](uint32_t) { return true; };
@@ -3552,7 +3555,10 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         }
 
                         // the MTP draft context holds the MTP block alone: its attention and indexer, no recurrent layer
-                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                        if (needs_mem_idx && params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            if (arch == LLM_ARCH_NEMOCHONK && (hparams.n_layer_nextn != 1 || !layers[hparams.n_layer()].nextn.eh_proj)) {
+                                throw std::runtime_error("NemoChonk MTP requires one loaded NextN block");
+                            }
                             filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
                             filter_recr = [&](uint32_t)    { return false; };
                             if (filter_idx) {

@@ -869,21 +869,29 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1>
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, int load_J = J>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
         const float * __restrict__ y_scale,
         const int stride_row_x, const int ncols_y, const int stride_col_dst,
-        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop) {
+        const int tile_x_max_i, const int tile_y_max_j, const int kb0_start, const int kb0_stop, bool relu_sqr = false) {
 
     constexpr int              warp_size  = ggml_cuda_get_physical_warp_size();
-    constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
+    constexpr int              nwarps     = ggml_cuda_mmq_get_nthreads(type, load_J, fallback, prec_src1) / warp_size;
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
-    constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
-    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1>();
+    constexpr int              I          = ggml_cuda_mmq_get_I(type, load_J, fallback, prec_src1);
+    constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, load_J, fallback, prec_src1>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback, prec_src1>();
+
+    if constexpr (J != load_J) {
+        // Short MXFP4 tails keep the 128-row loader and all eight waves. Each wave still owns 16 rows.
+        static_assert(type == GGML_TYPE_MXFP4 && !fallback && !fixup && load_J == 64 && (J == 16 || J == 32));
+        static_assert(I == 128 && nwarps == 8 && ggml_cuda_mmq_get_rows_per_warp(type, J, false, prec_src1) == 16);
+        static_assert(ggml_cuda_mmq_get_sram_stride(type, J, false, prec_src1) == ggml_cuda_mmq_get_sram_stride(type, load_J, false, prec_src1));
+        static_assert(ggml_cuda_mmq_get_K_vram(type, J, false, prec_src1) == ggml_cuda_mmq_get_K_vram(type, load_J, false, prec_src1));
+    }
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
@@ -951,6 +959,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
 
         __syncthreads();
+    }
+
+    // Only the compact kernel supplies complete, unscaled MXFP4 sums here.
+    if constexpr (type == GGML_TYPE_MXFP4 && !fixup && prec_src1 == GGML_PREC_Q8) {
+        if (relu_sqr) {
+#pragma unroll
+            for (int i = 0; i < J*I / (nwarps*warp_size); ++i) {
+                const float positive = fmaxf(tanhf(sum[i] * (1.0f/16.0f)) * 16.0f, 0.0f);
+                sum[i] = positive * positive;
+            }
+        }
     }
 
     if (fixup) {
@@ -1286,12 +1305,40 @@ static __global__ void build_mmq_routed_descriptors(
     }
 }
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+static int mxfp4_tail_width() {
+    static const bool narrow = !getenv("NEMO_MMQ_TAIL") || atoi(getenv("NEMO_MMQ_TAIL")) != 0;
+    static const bool short_tiles = !getenv("NEMO_MMQ_SMALL") || atoi(getenv("NEMO_MMQ_SMALL")) != 0;
+    return !narrow ? 64 : short_tiles ? 16 : 48;
+}
+
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+// Separate code objects keep the four dot loops from spilling registers in the long K product.
+template <bool short_tiles>
+static __device__ __forceinline__ void mxfp4_tile_64(
+        const char * x, int offset, const int * y, const int * ids, float * dst, int stride_x, int routes,
+        int stride_dst, int live, int blocks, bool relu_sqr, int min_width) {
+    if (short_tiles && live <= 16) {
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 16, false, false, GGML_PREC_Q8, 64>(
+                x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
+    } else if (short_tiles) {
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 32, false, false, GGML_PREC_Q8, 64>(
+                x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
+    } else if (min_width <= 48 && live <= 48) {
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 48, false, false, GGML_PREC_Q8>(
+                x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
+    } else {
+        mul_mat_q_process_tile<GGML_TYPE_MXFP4, 64, false, false, GGML_PREC_Q8>(
+                x, offset, y, ids, dst, nullptr, nullptr, stride_x, routes, stride_dst, 127, live-1, 0, blocks, relu_sqr);
+    }
+}
+#endif
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool short_tiles = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q_routed_compact(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
         const int32_t * __restrict__ expert_bounds, const uint32_t * __restrict__ descriptors,
-        const int max_descriptors, float * __restrict__ dst, const float * __restrict__ y_scale,
+        const int max_descriptors, float * __restrict__ dst, const float * __restrict__ y_scale, bool relu_sqr, int min_width,
         const uint3 blocks_per_ne00, const int nrows_x, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x,
         const uint3 sample_ratio, const int stride_sample_x) {
@@ -1315,6 +1362,11 @@ static __global__ void mul_mat_q_routed_compact(
         const int col_high = expert_bounds[zt + 1];
         const int col_diff = col_high - col_low;
 
+        if constexpr (type == GGML_TYPE_MXFP4 && J == 64 && !fallback && prec_src1 == GGML_PREC_Q8) {
+            if ((min_width == 16 && col_diff - jt*J <= 32) != short_tiles) {
+                continue;
+            }
+        }
         if (descriptor_idx != int(blockIdx.y)) {
             __syncthreads();
         }
@@ -1336,10 +1388,22 @@ static __global__ void mul_mat_q_routed_compact(
         const float * y_scale_tile = y_scale ? y_scale + col_low + jt * J : nullptr;
 
         constexpr bool fixup = false;
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+        // Keep the descriptor pitch. The narrower tile uses the same rows and waves and fits in this tile's LDS.
+        if constexpr (type == GGML_TYPE_MXFP4 && J == 64 && !fallback && prec_src1 == GGML_PREC_Q8) {
+            static_assert(ggml_cuda_mmq_get_I(type, 48, false, prec_src1) == I);
+            static_assert(ggml_cuda_mmq_get_nthreads(type, 48, false, prec_src1) == nwarps*warp_size);
+            mxfp4_tile_64<short_tiles>(x, offset_x, y + offset_y, ids_dst_shared, dst + it*I, stride_row_x,
+                    ncols_y, stride_col_dst, min(64, tile_y_max_j + 1), blocks_per_ne00.z, relu_sqr, min_width);
+            continue;
+        }
+#else
+        GGML_UNUSED(min_width);
+#endif
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + it * I, nullptr, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
-             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+             tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z, relu_sqr);
     }
 }
 
@@ -1488,6 +1552,7 @@ struct mmq_args {
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     int64_t ncols_max;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
+    bool relu_sqr = false;
 };
 
 static uint64_t fork_compact_calls[129] = {};
@@ -1497,11 +1562,15 @@ static uint64_t fork_compact_calls[129] = {};
 static bool fork_compact_shape(ggml_type type_x, bool fallback, int cc, bool routed,
         int64_t nchannels_x, int64_t nchannels_y, int64_t nsamples_x, int64_t nsamples_y,
         int64_t ncols_max, int64_t ncols_dst, int64_t ncols_x, int64_t nrows_x) {
+    if (!routed || fallback || !GGML_CUDA_CC_IS_RDNA3_5(cc) || nchannels_x != 512 || nchannels_y != 512 ||
+            nsamples_x != 1 || nsamples_y != 1 || ncols_max < 16 || ncols_max > 32768 || ncols_dst != ncols_max * 10) {
+        return false;
+    }
+    if (type_x == GGML_TYPE_MXFP4) {
+        static const bool compact = !getenv("NEMO_MMQ_COMPACT") || atoi(getenv("NEMO_MMQ_COMPACT")) != 0;
+        return compact && ((ncols_x == 768 && nrows_x == 4096) || (ncols_x == 4096 && nrows_x == 768));
+    }
     return (type_x == GGML_TYPE_IQ4_NL || type_x == GGML_TYPE_IQ3_S || type_x == GGML_TYPE_IQ4_XS) &&
-        GGML_CUDA_CC_IS_RDNA3_5(cc) && !fallback &&
-        routed && nchannels_x == 512 && nchannels_y == 512 &&
-        nsamples_x == 1 && nsamples_y == 1 && ncols_max >= 16 && ncols_max <= 32768 &&
-        ncols_dst == ncols_max * 10 &&
         ((ncols_x == 2560 && nrows_x == 640) || (ncols_x == 640 && nrows_x == 2560));
 }
 
@@ -1580,10 +1649,19 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                 J, args.ncols_max, args.ncols_x, args.nrows_x, block_nums_xy_tiling.x*block_nums_xy_tiling.y*block_nums_xy_tiling.z,
                 compact_grid.x*compact_grid.y*compact_grid.z);
         }
-        mul_mat_q_routed_compact<type, J, fallback, prec_src1><<<compact_grid, block_dims, nbytes_shared, stream>>>
-            (args.x, args.y, args.ids_dst, args.expert_bounds, descriptors.get(), max_descriptors, args.dst, args.y_scale,
-             blocks_per_ne00_fd, args.nrows_x, args.stride_row_x, args.ncols_y, args.nrows_dst,
-             channel_ratio_fd, args.stride_channel_x, sample_ratio_fd, args.stride_sample_x);
+        const int min_width = mxfp4_tail_width();
+        auto launch = [&](auto kernel) {
+            kernel<<<compact_grid, block_dims, nbytes_shared, stream>>>
+                (args.x, args.y, args.ids_dst, args.expert_bounds, descriptors.get(), max_descriptors, args.dst, args.y_scale, args.relu_sqr, min_width,
+                 blocks_per_ne00_fd, args.nrows_x, args.stride_row_x, args.ncols_y, args.nrows_dst,
+                 channel_ratio_fd, args.stride_channel_x, sample_ratio_fd, args.stride_sample_x);
+        };
+        launch(mul_mat_q_routed_compact<type, J, fallback, prec_src1>);
+        if constexpr (type == GGML_TYPE_MXFP4 && J == 64 && !fallback && prec_src1 == GGML_PREC_Q8) {
+            if (min_width == 16) {
+                launch(mul_mat_q_routed_compact<type, J, fallback, prec_src1, true>);
+            }
+        }
         return;
     }
 
@@ -1743,6 +1821,7 @@ extern DECL_MMQ_CASE_W4A4(GGML_TYPE_NVFP4);
 // -------------------------------------------------------------------------------------------------------------------------
 
 void ggml_cuda_mul_mat_q(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst);
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        ggml_tensor * relu_sqr = nullptr, ggml_tensor * qkv = nullptr, ggml_tensor * down = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);

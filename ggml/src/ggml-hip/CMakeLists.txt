@@ -147,3 +147,9 @@ if (GGML_HIP_RCCL)
 endif()
 
 target_link_libraries(ggml-hip PRIVATE ggml-base hip::host roc::rocblas roc::hipblas)
+
+if (WIN32 AND GPU_TARGETS STREQUAL "gfx1151" AND NOT GGML_BACKEND_DL AND LLAMA_BUILD_TOOLS)
+    add_executable(nemo-ceiling EXCLUDE_FROM_ALL ../../../tools/nemo-ceiling.cpp)
+    target_compile_features(nemo-ceiling PRIVATE cxx_std_17)
+    target_link_libraries(nemo-ceiling PRIVATE ggml-hip ggml-base hip::device hip::host roc::hipblas)
+endif()

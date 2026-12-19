@@ -1203,8 +1203,10 @@ void launch_fattn(
         const int blocks_per_wave = nsm * max_blocks_per_sm;
         int nwaves_best = 0;
         int efficiency_percent_best = 0;
+        // Match the one-query split over KV while launching all verification rows together.
+        const int tiles_for_split = KQV->op_params[6] == 1 && ncols1 == 1 ? ntiles_dst / ntiles_x : ntiles_dst;
         for (int parallel_blocks_test = parallel_blocks; parallel_blocks_test <= ntiles_KV; ++parallel_blocks_test) {
-            const int nblocks_total = ntiles_dst * parallel_blocks_test;
+            const int nblocks_total = tiles_for_split * parallel_blocks_test;
             const int nwaves = (nblocks_total + blocks_per_wave - 1) / blocks_per_wave;
             const int efficiency_percent = 100 * nblocks_total / (nwaves*blocks_per_wave);
 

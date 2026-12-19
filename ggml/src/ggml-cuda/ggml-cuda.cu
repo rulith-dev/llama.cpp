@@ -4117,7 +4117,11 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const int64_t       n_seqs    = src_v->ne[3];
     const int64_t       D         = S_v * S_v * H;
     const int64_t       K         = ggml_get_op_params_i32(gdn, 0); // snapshot slot count
-    const int64_t       n_written = std::min<int64_t>(n_tokens, K); // newest n_written slots are written
+    static const bool gdp_cache = !getenv("NEMO_GDP_CACHE") || atoi(getenv("NEMO_GDP_CACHE")) != 0;
+    const bool gdp = gdp_cache && K > 1 && (K - 1) % 3 == 0 && gdn->op_params[5] == 3 &&
+            S_v == 128 && H == 24 && n_seqs == 1 && n_tokens <= 12 && n_tokens % 3 == 0 &&
+            gdn->src[3]->ne[0] == 1 && GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+    const int64_t n_written = gdp ? std::min(n_tokens / 3, (K - 1) / 3 + 1) : std::min(n_tokens, K);
 
     // snapshot tail starts right after the attention scores
     const size_t tail_off = ggml_row_size(GGML_TYPE_F32, S_v * H * n_tokens * n_seqs);
@@ -4143,9 +4147,18 @@ static int ggml_cuda_try_gdn_cache_fusion(
     const ggml_tensor * src = cpy->src[0]; // view of the gdn snapshot tail
     const ggml_tensor * dst = cpy->src[1]; // cache view the kernel writes to
 
-    // src must be this gdn's snapshot tail (contiguous, at the tail offset)
-    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off ||
-        !ggml_is_contiguous(src)) {
+    if (src->op != GGML_OP_VIEW || src->view_src != gdn || src->view_offs != tail_off) {
+        return 0;
+    }
+    if (gdp) {
+        // Only the last update of each token is a valid rollback boundary.
+        if (src->ne[0] != D || src->ne[1] != 1 || src->ne[2] != n_written || src->ne[3] != 1 ||
+                src->nb[0] != sizeof(float) || src->nb[2] != 3*D*sizeof(float) ||
+                dst->nb[2] < D*sizeof(float) || dst->nb[2] % sizeof(float) != 0) {
+            return 0;
+        }
+        fused_state_cpy.snapshot_step = 3;
+    } else if (!ggml_is_contiguous(src)) {
         return 0;
     }
 
@@ -6283,6 +6296,48 @@ static int ggml_cuda_mmh_moe_reduce(ggml_backend_cuda_context & ctx, ggml_cgraph
 #endif
 }
 
+static bool ggml_cuda_try_qkv_mmq(ggml_backend_cuda_context & ctx, ggml_cgraph * graph, int i) {
+    static const bool enabled = !getenv("NEMO_QKV_PACK") || atoi(getenv("NEMO_QKV_PACK")) != 0;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    auto * q = graph->nodes[i];
+    const int64_t t = q->ne[1];
+    if (!enabled || t < 128 || t > 32768 || !GGML_CUDA_CC_IS_RDNA3_5(cc) ||
+            !ctx.stream_context().concurrent_events.empty() ||
+            !ggml_can_fuse_subgraph(graph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_CONCAT,
+                                                GGML_OP_MUL_MAT, GGML_OP_CONCAT }, { i + 4 })) {
+        return false;
+    }
+    auto * k = graph->nodes[i + 1];
+    auto * qk = graph->nodes[i + 2];
+    auto * v = graph->nodes[i + 3];
+    auto * out = graph->nodes[i + 4];
+    auto * x = q->src[1];
+    const int last = i + 4;
+    if (qk->src[0] != q || qk->src[1] != k || out->src[0] != qk || out->src[1] != v ||
+            qk->op_params[0] != 0 || out->op_params[0] != 0 || k->ne[0] != 9216 || v->ne[0] != 4608 ||
+            x->type != GGML_TYPE_F32 || x->ne[0] != 3072 || x->ne[1] != t || !ggml_is_matrix(x) || !ggml_is_contiguous(x) ||
+            out->type != GGML_TYPE_F32 || out->ne[0] != 16896 || out->ne[1] != t || !ggml_is_matrix(out) || !ggml_is_contiguous(out) ||
+            !ggml_cuda_should_use_mmq(GGML_TYPE_Q8_0, cc, t, 0) ||
+            !ggml_cuda_check_fusion_memory_ranges(graph, i, 5, &last, 1)) {
+        return false;
+    }
+    for (auto * projection : { q, k, v }) {
+        const auto * w = projection->src[0];
+        if (projection->src[1] != x || projection->type != GGML_TYPE_F32 || projection->ne[1] != t ||
+                !ggml_is_matrix(projection) || !ggml_is_contiguous(projection) ||
+                projection->op_params[1] == GGML_HINT_SRC0_IS_HADAMARD || w->op != GGML_OP_NONE ||
+                w->type != GGML_TYPE_Q8_0 || w->ne[0] != 3072 || w->ne[1] != projection->ne[0] ||
+                !ggml_is_matrix(w) || !ggml_is_contiguous(w) || !ggml_backend_buffer_is_cuda(w->buffer) ||
+                ggml_cuda_mean4_ranges_overlap(w, out) || ggml_cuda_mmb_supported_mm(w, x, projection)) {
+            return false;
+        }
+    }
+    static const int logged = fprintf(stderr, "NEMO_QKV_PACK shared Q8_1 input\n");
+    GGML_UNUSED(logged);
+    ggml_cuda_mul_mat_q(ctx, q->src[0], x, nullptr, q, nullptr, out);
+    return true;
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     if (ggml_cuda_fusion_disabled()) {
@@ -6290,6 +6345,10 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 3072 && ggml_cuda_try_qkv_mmq(*cuda_ctx, cgraph, i)) {
+        return 4;
+    }
 
     if (g_mmh_moe.fold_mul && (node == g_mmh_moe.fold_gin || node == g_mmh_moe.fold_sig)) {
         return 0;   // the folded shared expert's gate: plain nodes, its MUL is the reduce's
@@ -6426,10 +6485,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
         if (node->op == GGML_OP_SSM_CONV && ggml_cuda_gdn_conv_match_at_conv(cgraph, i, gm)) {
             // strixllama: with the q and k norms after it in the same pass (STRIX_GDN_CONV_NORM=0: off)
+            ggml_cuda_gdp_layout layout;
+            if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                    cuda_ctx->stream_context().concurrent_events.empty() && ggml_cuda_gdp_conv_layout(cgraph, gm, layout) &&
+                    ggml_cuda_gdp_conv_run(*cuda_ctx, gm, layout)) {
+                return 12;
+            }
             ggml_cuda_gdn_conv_norm gn;
             if (ggml_cuda_gdn_conv_norm_match(cgraph, gm, gn)) {
                 ggml_cuda_gdn_conv_norm_run(*cuda_ctx, gm, gn);
                 return gn.last - i;
+            }
+            if (gm.C == 16896) {
+                static const int logged = getenv("NEMO_CHECK_PATHS") ? fprintf(stderr, "NEMO_GDP_CONV direct\n") : 0;
+                GGML_UNUSED(logged);
             }
             ggml_cuda_gdn_conv_direct(*cuda_ctx, gm);
             return 1;
@@ -6636,6 +6705,91 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst, merge);
                 return count - 1;
             }
+        }
+    }
+
+    static const bool hc_prefill = !getenv("NEMO_HC_PREFILL") || atoi(getenv("NEMO_HC_PREFILL")) != 0;
+    if (node->op == GGML_OP_DSV4_HC_PRE && node->ne[0] == 3072 &&
+            (node->ne[1] <= 4 || (hc_prefill && node->ne[1] <= 32768 && ggml_is_contiguous(node->src[1]))) &&
+            node->src[0]->ne[1] == 3 && node->op_params[1] == 0 && ggml_get_op_params_f32(node, 0) == 1.0f &&
+            GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc)) {
+        static const bool enabled = (!getenv("NEMO_HC_NORM") || atoi(getenv("NEMO_HC_NORM")) != 0) &&
+                (!getenv("STRIX_RMS_VEC") || atoi(getenv("STRIX_RMS_VEC")) == 0);
+        if (enabled && ggml_can_fuse(cgraph, i, { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL })) {
+            const int last = i + 2;
+            auto * mul = cgraph->nodes[last];
+            const auto * w = mul->src[1];
+            if (mul->src[0] == cgraph->nodes[i + 1] && w->type == GGML_TYPE_F32 && ggml_nelements(w) == 3072 &&
+                    w->ne[0] == 3072 && ggml_is_contiguous(w) && ggml_is_contiguous(node->src[0]) &&
+                    node->src[1]->nb[0] == sizeof(float) && node->src[1]->nb[1] % sizeof(float) == 0 &&
+                    mul->type == GGML_TYPE_F32 && ggml_is_contiguous(mul) && ggml_are_same_shape(node, mul) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &last, 1)) {
+                if (node->ne[1] > 4) {
+                    static const int logged = fprintf(stderr, "NEMO_HC_PREFILL pre + norm\n");
+                    GGML_UNUSED(logged);
+                }
+                if (node->ne[1] <= 4) {
+                    static const int logged = getenv("NEMO_CHECK_PATHS") ? fprintf(stderr, "NEMO_HC_NORM short\n") : 0;
+                    GGML_UNUSED(logged);
+                }
+                ggml_cuda_op_hc_pre_norm(*cuda_ctx, node, mul);
+                return 2;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0]->type == GGML_TYPE_MXFP4 && node->ne[0] == 4096 &&
+            node->ne[2] > 16 && node->ne[2] <= 32768 && node->ne[1] == 10 && node->ne[3] == 1) {
+        static const bool enabled = (!getenv("NEMO_MMQ_ACT") || atoi(getenv("NEMO_MMQ_ACT")) != 0) &&
+                (!getenv("NEMO_FFN_FUSE") || atoi(getenv("NEMO_FFN_FUSE")) != 0);
+        const auto * w = node->src[0];
+        const auto * x = node->src[1];
+        const auto * ids = node->src[2];
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const int last = i + 5;
+        if (enabled && ids && ids->ne[0] == 10 && x->ne[2] == node->ne[2] && x->type == GGML_TYPE_F32 &&
+                node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && w->ne[0] == 768 && w->ne[1] == 4096 &&
+                fork_compact_shape(w->type, false, cc, true, w->ne[2], w->ne[2], w->ne[3], x->ne[3],
+                        x->ne[2], x->ne[2]*10, w->ne[0], w->ne[1]) &&
+                ggml_cuda_should_use_mmq(w->type, cc, x->ne[2], w->ne[2]) &&
+                ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT_ID, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+                ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_TANH &&
+                ggml_get_unary_op(cgraph->nodes[i + 4]) == GGML_UNARY_OP_RELU &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 1], 0) == 1.0f/16.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 3], 0) == 16.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 1], 1) == 0.0f &&
+                ggml_get_op_params_f32(cgraph->nodes[i + 3], 1) == 0.0f &&
+                cgraph->nodes[last]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[last]) &&
+                ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, &last, 1)) {
+            static const int logged = fprintf(stderr, "NEMO_MMQ_ACT compact activation rows=%lld\n", (long long) node->ne[2]);
+            GGML_UNUSED(logged);
+#ifdef GGML_USE_HIP
+            static const bool pair = !getenv("NEMO_MMQ_PAIR") || atoi(getenv("NEMO_MMQ_PAIR")) != 0;
+            const int end = last + 1;
+            if (pair && fork_compact_j(x->ne[2]*10, 512) == 64 && x->ne[1] == 1 && x->ne[0] == 768 &&
+                    cuda_ctx->stream_context().concurrent_events.empty() && ggml_is_contiguous(x) &&
+                    ids->type == GGML_TYPE_I32 && ids->ne[1] == x->ne[2] && ggml_is_matrix(ids) &&
+                    ids->nb[0] == 4 && ids->nb[1] >= 40 && ids->nb[1] <= 512*4 && ids->nb[1] % 4 == 0 &&
+                    w->op == GGML_OP_NONE && ggml_is_contiguous(w) && ggml_backend_buffer_is_cuda(w->buffer) &&
+                    end < cgraph->n_nodes && cgraph->nodes[end]->op == GGML_OP_MUL_MAT_ID && (cgraph->nodes[end]->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                    ggml_node_has_n_uses(cgraph, last, 1) && ggml_cuda_check_fusion_memory_ranges(cgraph, i, 7, &end, 1)) {
+                auto * down = cgraph->nodes[end];
+                const auto * wd = down->src[0];
+                if (down->src[1] == cgraph->nodes[last] && down->src[2] == ids && wd->op == GGML_OP_NONE &&
+                        wd->type == GGML_TYPE_MXFP4 && wd->ne[0] == 4096 && wd->ne[1] == 768 && wd->ne[2] == 512 &&
+                        wd->ne[3] == 1 && ggml_is_contiguous(wd) && ggml_backend_buffer_is_cuda(wd->buffer) &&
+                        down->type == GGML_TYPE_F32 && ggml_is_contiguous(down) && down->ne[0] == 768 &&
+                        down->ne[1] == 10 && down->ne[2] == x->ne[2] && down->ne[3] == 1 &&
+                        !ggml_cuda_mean4_ranges_overlap(wd, down) && !ggml_cuda_mean4_ranges_overlap(w, down)) {
+                    static const int packed = fprintf(stderr, "NEMO_MMQ_PAIR shared routes J=64\n");
+                    GGML_UNUSED(packed);
+                    ggml_cuda_mul_mat_q(*cuda_ctx, w, x, ids, node, cgraph->nodes[last], nullptr, down);
+                    return 6;
+                }
+            }
+#endif
+            ggml_cuda_mul_mat_q(*cuda_ctx, w, x, ids, node, cgraph->nodes[last]);
+            return 5;
         }
     }
 
@@ -7333,6 +7487,18 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
+        static const bool fuse_relu = !getenv("NEMO_FFN_FUSE") || atoi(getenv("NEMO_FFN_FUSE")) != 0;
+        const int sqr_idx = i + 4;
+        if (fuse_relu && ggml_is_contiguous(node->src[0]) && ggml_get_op_params_f32(cgraph->nodes[i + 2], 0) == 16.0f &&
+                ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SQR }) &&
+                ggml_get_unary_op(cgraph->nodes[i + 3]) == GGML_UNARY_OP_RELU &&
+                cgraph->nodes[sqr_idx]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[sqr_idx]) &&
+                (cgraph->nodes[sqr_idx]->data == node->src[0]->data || ggml_cuda_check_fusion_memory_ranges(cgraph, i, 5, &sqr_idx, 1))) {
+            static const int logged = getenv("NEMO_CHECK_PATHS") ? fprintf(stderr, "NEMO_FFN_FUSE cap + ReLU2\n") : 0;
+            GGML_UNUSED(logged);
+            ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node, cgraph->nodes[sqr_idx]);
+            return 4;
+        }
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
     }
@@ -8340,6 +8506,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 if (ggml_cuda_gdn_conv_match_at_concat(cgraph, i, gm)) {
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), cgraph->nodes[gm.conv_idx]);
                     params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), cgraph->nodes[gm.conv_idx]);
+                    ggml_cuda_gdp_layout layout;
+                    if (GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                            ggml_cuda_gdp_conv_layout(cgraph, gm, layout)) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.x), layout.v);
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(gm.state), layout.v);
+                    }
                 }
                 continue;
             }

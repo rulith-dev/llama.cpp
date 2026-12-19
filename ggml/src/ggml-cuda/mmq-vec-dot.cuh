@@ -162,7 +162,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
 
     const int i0 = (threadIdx.y / ntx) * rows_per_warp;
 
-    for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+    auto step = [&](int k01) {
         const int k0 = k00 + k01;
 
         tile_A A[ntx];
@@ -196,6 +196,20 @@ static __device__ __forceinline__ void ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma(
                     sum[(j0/tile_C::J + n)*tile_C::ne + l] += C.x[l]*dA*dB;
                 }
             }
+        }
+    };
+#if defined(RDNA3_5)
+    if constexpr (type == GGML_TYPE_MXFP4 && !fallback && J <= 32) {
+        // Keep the four K fragments serial. Unrolling spills the short routed tile to scratch.
+#pragma unroll 1
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            step(k01);
+        }
+    } else
+#endif
+    {
+        for (int k01 = 0; k01 < MMQ_TILE_NE_K; k01 += QI8_0) {
+            step(k01);
         }
     }
 #else

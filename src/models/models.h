@@ -100,7 +100,14 @@ struct llm_build_delta_net_base : public llm_graph_context {
             ggml_tensor *        b,
             ggml_tensor *        s,
             int                  il,
-            int64_t              s0 = 0);
+            int64_t              s0 = 0,
+            int64_t              steps_per_token = 1);
+
+    void build_mtp_store_kv(
+            llm_graph_input_attn_kv * inp,
+            ggml_tensor *             k_cur,
+            ggml_tensor *             v_cur,
+            int                       il);
 };
 
 struct llm_build_lfm_base : public llm_graph_context {
@@ -1560,8 +1567,10 @@ struct llama_model_nemochonk : public llama_model_base {
         const llama_model & model;
 
     private:
-        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
-        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il);
+        ggml_tensor * build_trunk(llm_graph_input_mem_hybrid * inp);
+        ggml_tensor * build_mtp(llm_graph_input_mem_hybrid * inp, bool store_only);
+        ggml_tensor * build_mqa(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only = false);
+        ggml_tensor * build_indexer_mask(llm_graph_input_mem_hybrid * inp, ggml_tensor * x, int il, bool store_only);
         ggml_tensor * build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il);
         ggml_tensor * build_moe(ggml_tensor * x, ggml_tensor * shortcut, int il);
 
@@ -2741,14 +2750,6 @@ struct llama_model_qwen4exp : public llama_model_base {
 
         ggml_tensor * build_mtp_share_reuse(
   const llama_memory_hybrid_idx_context * mctx_hyb);
-
-        // strixllama: a ubatch without outputs stores K and V (rotated as build_attn would) and attends to nothing
-        void build_mtp_store_kv(
-        llm_graph_input_attn_kv * inp,
-                    ggml_tensor * k_cur,
-                    ggml_tensor * v_cur,
-                            int   il);
-
 
         // QSA: token indices this layer's queries may attend to, or nullptr for dense
         ggml_tensor * build_qsa_top_k(

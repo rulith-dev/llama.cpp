@@ -1365,6 +1365,15 @@ static void launch_fattn_tile_switch_ncols1(ggml_backend_cuda_context & ctx, ggm
     constexpr size_t nbytes_shared = 0;
 
 #ifdef GGML_USE_HIP
+    if constexpr (DKQ == 256 && DV == 256 && ncols2 == 8) {
+        if (GGML_CUDA_CC_IS_RDNA3_5(cc) && dst->op_params[6] == 1 && dst->src[1]->type == GGML_TYPE_F16 && dst->src[2]->type == GGML_TYPE_F16) {
+            const int nwarps = ggml_cuda_fattn_tile_get_nthreads(DKQ, DV, 8, cc) / warp_size;
+            const int nbatch = ggml_cuda_fattn_tile_get_nbatch_fa(DKQ, DV, 8, cc);
+            launch_fattn<DV, 1, 8>(ctx, dst, flash_attn_tile<DKQ, DV, 1, 8, use_logit_softcap>,
+                    nwarps, nbytes_shared, nbatch, true, true, false, false, warp_size);
+            return;
+        }
+    }
     if constexpr (DKQ <= 128) {
         if (Q->ne[1] > 32/ncols2) {
             constexpr int cols_per_block = 64;

@@ -1989,6 +1989,12 @@ private:
         SRV_INF("loading model '%s'\n", params.model.get_name().c_str());
         SRV_TRC("local path '%s'\n", params.model.path.c_str());
 
+        if (!params_base.n_ubatch_explicit && params_base.n_ubatch == 512 && params_base.n_batch > 512 &&
+                !params_base.embedding && common_get_gguf_info(params_base.model.path).arch == "nemochonk") {
+            params_base.n_ubatch = std::min(2048, params_base.n_batch);
+            SRV_INF("NemoChonk default n_ubatch = %d\n", params_base.n_ubatch);
+        }
+
         std::string & mmproj_path = params_base.mmproj.path;
         mtmd_context_params mparams = mtmd_context_params_default();
         if (has_mmproj) {

@@ -3117,6 +3117,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_add_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+        // Keep short GDP verification batches on the one-query attention reduction.
+        static const bool verify_fa = !getenv("NEMO_VERIFY_FA") || atoi(getenv("NEMO_VERIFY_FA")) != 0;
+        if (verify_fa && hparams.ssm_householder_count == 3 && q->ne[1] >= 2 && q->ne[1] <= 4) {
+            cur->op_params[6] = 1;
+        }
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
         if (v_mla) {

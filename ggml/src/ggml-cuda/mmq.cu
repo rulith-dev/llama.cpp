@@ -131,8 +131,68 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_tensor * src0, const ggm
     return GGML_PREC_Q4;
 }
 
+#ifdef GGML_USE_HIP
+// One descriptor covers up to 64 sorted routes. Reuse the operand LDS after the last dot barrier.
+template <bool short_tiles>
+static __global__ void __launch_bounds__(256) mxfp4_up_pack(
+        const char * weights, const int * input, const int * bounds, const uint32_t * descriptors,
+        block_q8_1_mmq * packed, int routes, int min_width) {
+#if defined(RDNA3_5) && defined(AMD_WMMA_AVAILABLE)
+    const uint32_t desc = descriptors[blockIdx.y];
+    if (desc == UINT32_MAX) {
+        return;
+    }
+    const int expert = desc & 65535;
+    const int first = bounds[expert] + 64*(desc >> 16);
+    const int live = min(64, bounds[expert + 1] - first);
+    if ((min_width == 16 && live <= 32) != short_tiles) {
+        return;
+    }
+    const int offset = (expert*4096 + blockIdx.x*128)*(768/32);
+    const int * y = input + first*(sizeof(block_q8_1_mmq)/sizeof(int));
+    extern __shared__ int scratch[];
+    const int tid = threadIdx.y*32 + threadIdx.x;
+    if (tid < 64) {
+        scratch[tid] = tid;
+    }
+    __syncthreads();
+    float * values = (float *) (scratch + 64);
+    mxfp4_tile_64<short_tiles>(weights, offset, y, scratch, values, 24, routes, 128, live, 24, true, min_width);
+    __syncthreads();
+
+    // Same D4 scale and byte order as quantize_mmq_q8_1, one wave per 128 hidden values.
+    const int lane = threadIdx.x;
+    for (int j = threadIdx.y; j < live; j += 8) {
+        const float4 v = ((const float4 *) values)[j*32 + lane];
+        float amax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+#pragma unroll
+        for (int mask = 4; mask; mask >>= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, mask, 32));
+        }
+        const float inv = amax == 0.0f ? 0.0f : 127.0f / amax;
+        char4 q;
+        q.x = roundf(v.x*inv);
+        q.y = roundf(v.y*inv);
+        q.z = roundf(v.z*inv);
+        q.w = roundf(v.w*inv);
+        auto & block = packed[blockIdx.x*routes + first + j];
+        ((char4 *) block.qs)[lane] = q;
+        if (lane % 8 == 0) {
+            block.d4[lane/8] = amax == 0.0f ? 0.0f : 1.0f / inv;
+        }
+    }
+#else
+    GGML_UNUSED_VARS(weights, input, bounds, descriptors, packed, routes, min_width);
+#if defined(__HIP_DEVICE_COMPILE__)
+    NO_DEVICE_CODE;
+#endif
+#endif
+}
+#endif
+
 void ggml_cuda_mul_mat_q(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+        ggml_tensor * relu_sqr, ggml_tensor * qkv, ggml_tensor * down) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
@@ -156,7 +216,7 @@ void ggml_cuda_mul_mat_q(
 
     const char  * src0_d = (const char  *) src0->data;
     const float * src1_d = (const float *) src1->data;
-    float       *  dst_d = (float       *)  dst->data;
+    float       *  dst_d = (float       *) (relu_sqr ? relu_sqr : dst)->data;
 
     // If src0 is a temporary compute buffer, clear any potential padding.
     if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
@@ -234,6 +294,12 @@ void ggml_cuda_mul_mat_q(
     }
     GGML_ASSERT(J_best > 0);
 
+    static const bool check_paths = getenv("NEMO_CHECK_PATHS") != nullptr;
+    if (check_paths && ids && src0->type == GGML_TYPE_MXFP4 && J_best == 64) {
+        static const int logged = fprintf(stderr, "MXFP4 min_width=%d\n", mxfp4_tail_width());
+        GGML_UNUSED(logged);
+    }
+
     // A tile of size J can read in at most J - 1 extra columns.
     // For simplicity, round up the padding of a full tile to a multiple of the number of bytes that nthreads can load in parallel.
     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
@@ -279,6 +345,19 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ne1, J_best};
+        if (qkv) {
+            // Same K, quantizer, tile geometry and input. Only the weight pointer and output slice change.
+            mmq_args part = args;
+            part.dst = (float *) qkv->data;
+            part.nrows_dst = qkv->ne[0];
+            for (const ggml_tensor * projection : {dst, qkv->src[0]->src[1], qkv->src[1]}) {
+                part.x = (const char *) projection->src[0]->data;
+                part.nrows_x = projection->ne[0];
+                ggml_cuda_mul_mat_q_switch_type(ctx, part, stream, prec_src1);
+                part.dst += part.nrows_x;
+            }
+            return;
+        }
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -360,8 +439,48 @@ void ggml_cuda_mul_mat_q(
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02, ne02, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
-        ne12, J_best};
+        ne12, J_best, relu_sqr != nullptr};
 
+#ifdef GGML_USE_HIP
+    if (down) {
+        GGML_ASSERT(J_best == 64 && prec_src1 == GGML_PREC_Q8 && dedup_bcast && relu_sqr);
+        const int routes = ne_get_rows;
+        const int capacity = (routes + 63)/64 + 512;
+        ggml_cuda_pool_alloc<uint32_t> descriptors(ctx.pool(), capacity);
+        ggml_cuda_pool_alloc<char> hidden(ctx.pool(), size_t(routes)*32*sizeof(block_q8_1_mmq) + src1_q8_1_padding);
+        build_mmq_routed_descriptors<64><<<1, MMQ_ROUTED_MAX_EXPERTS, 0, stream>>>(
+                expert_bounds.get(), descriptors.get(), 512, capacity);
+
+        const auto config = ggml_cuda_mmq_get_config(GGML_TYPE_MXFP4, 64, false, cc, GGML_PREC_Q8);
+        const size_t lds = mmq_get_nbytes_shared(config, cc);
+        GGML_ASSERT(config.I == 128 && config.nthreads == 256 && lds >= (64 + 64*128)*sizeof(float));
+        const int min_width = mxfp4_tail_width();
+        const uint3 one = init_fastdiv_values(1);
+        auto up_tile = [&](auto kernel) {
+            kernel<<<dim3(32, capacity), dim3(32, 8), lds, stream>>>(
+                    args.x, args.y, args.expert_bounds, descriptors.get(), (block_q8_1_mmq *) hidden.get(), routes, min_width);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        auto down_tile = [&](auto kernel) {
+            kernel<<<dim3(6, capacity), dim3(32, 8), lds, stream>>>(
+                    (const char *) down->src[0]->data, (const int *) hidden.get(), args.ids_dst, args.expert_bounds,
+                    descriptors.get(), capacity, (float *) down->data, nullptr, false, min_width,
+                    init_fastdiv_values(4096/32), 768, 4096/32, routes, 768, one, 768*(4096/32), one, 0);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        up_tile(mxfp4_up_pack<false>);
+        if (min_width == 16) {
+            up_tile(mxfp4_up_pack<true>);
+        }
+        down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8>);
+        if (min_width == 16) {
+            down_tile(mul_mat_q_routed_compact<GGML_TYPE_MXFP4, 64, false, GGML_PREC_Q8, true>);
+        }
+        return;
+    }
+#else
+    GGML_UNUSED(down);
+#endif
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }
 

@@ -262,7 +262,10 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                 const bool pending = rs_idx[seq_id] != 0;
                 // strixllama: a cell with records (deferred rollback) goes back at most as far as its last batch
                 // (the records before it may be pending too); after a plain batch, as far as its snapshots
-                const uint32_t lim = rec_n[tail_id] > 0 ? std::min(rec_last[tail_id], n_rs_seq) : n_rs_seq;
+                uint32_t lim = rec_n[tail_id] > 0 ? std::min(rec_last[tail_id], n_rs_seq) : n_rs_seq;
+                if (hparams.ssm_householder_count) {
+                    lim = std::min(lim, cell.rs_valid);
+                }
                 if (!pending && rollback >= 1 && rollback <= (llama_pos) lim) {
                     set_rs_idx(seq_id, (uint32_t) rollback);
                     cell.pos = p0 - 1;
@@ -987,6 +990,9 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         }
 
         for (int i = min; i <= max; ++i) {
+            if (hparams.ssm_householder_count && n_rs_seq > 0) {
+                cells[i].rs_valid = uint32_t(i - min) < n_seqs ? ubatch.ntok(i - min) - 1 : 0;
+            }
             if (cells[i].src < 0) {
                 GGML_ASSERT(rs_z >= 0);
                 cells[i].src0 = rs_z;
@@ -1180,6 +1186,7 @@ void llama_memory_recurrent::state_read(llama_io_read_i & io, llama_seq_id seq_i
     for (uint32_t i = 0; i < size; ++i) {
         if (seq_id == -1 || cells[i].has_seq_id(seq_id)) {
             rec_n[i] = 0;
+            cells[i].rs_valid = 0;
         }
     }
 }

@@ -134,6 +134,7 @@ public:
         int32_t   src  = -1; // used to know where states should be copied from
         int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
         int32_t   tail = -1;
+        uint32_t  rs_valid = 0;
 
         std::set<llama_seq_id> seq_id;
 

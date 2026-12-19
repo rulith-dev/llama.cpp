@@ -245,6 +245,45 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             eps, n_iter);
 }
 
+// Same 1024-thread reduction and column order as scalar rms_norm_f32.
+static __global__ void hc_pre_norm_3(const float * x, const float * w, const float * norm, float * dst,
+                                    int64_t stride, float eps) {
+    const int row = blockIdx.x;
+    x += row*3*3072;
+    w += row*stride;
+    float mix[3];
+    float sum = 0.0f;
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int col = threadIdx.x + k*1024;
+        float v = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            v = fmaf(x[col + j*3072], w[j], v);
+        }
+        mix[k] = v;
+        sum = fmaf(v, v, sum);
+    }
+    extern __shared__ float partial[];
+    sum = block_reduce<block_reduce_method::SUM, 1024>(sum, partial);
+    const float scale = rsqrtf(sum / 3072 + eps);
+#pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        const int col = threadIdx.x + k*1024;
+        dst[row*3072 + col] = (scale*mix[k])*norm[col];
+    }
+}
+
+void ggml_cuda_op_hc_pre_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * pre, ggml_tensor * mul) {
+    const auto * w = pre->src[1];
+    const ggml_cuda_kernel_launch_params params(dim3(pre->ne[1]), dim3(1024), 32*sizeof(float), ctx.stream());
+    ggml_cuda_kernel_launch(hc_pre_norm_3, params, (const float *) pre->src[0]->data, (const float *) w->data,
+            (const float *) mul->src[1]->data, (float *) mul->data, int64_t(w->nb[1]/sizeof(float)),
+            ggml_get_op_params_f32(mul->src[0], 0));
+}
+
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * x       = dst->src[0];
     const ggml_tensor * weights = dst->src[1];
@@ -280,6 +319,28 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             scale);
 }
 
+// Keep all three residuals live across destinations, including non-diagonal mixes.
+static __global__ void hc_post_3(const float * x, const float * residual, const float * post, const float * comb, float * dst) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+    const int row = blockIdx.y;
+    const int col = blockIdx.x*blockDim.x + threadIdx.x;
+    const int base = row*3*3072 + col;
+    const float update = x[row*3072 + col];
+    const float a = residual[base];
+    const float b = residual[base + 3072];
+    const float c = residual[base + 6144];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        // The generic loop rounds the update first. Contract only the residual products.
+        float sum = update * post[row*3 + j];
+        sum = fmaf(a, comb[row*9 + j], sum);
+        sum = fmaf(b, comb[row*9 + 3 + j], sum);
+        sum = fmaf(c, comb[row*9 + 6 + j], sum);
+        dst[base + j*3072] = sum;
+    }
+}
+
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
     const ggml_tensor * x        = dst->src[0];
@@ -311,6 +372,19 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
+
+    static const bool post3 = !getenv("NEMO_HC_POST3") || atoi(getenv("NEMO_HC_POST3")) != 0;
+    if (post3 && !gated && comb && hc == 3 && n_embd == 3072 && n_tokens >= 16 && n_tokens <= 32768 &&
+            GGML_CUDA_CC_IS_RDNA3_5(ggml_cuda_info().devices[ctx.device].cc) &&
+            ggml_is_contiguous(x) && ggml_is_contiguous(residual) && ggml_is_contiguous(post) &&
+            ggml_is_contiguous(comb) && ggml_is_contiguous(dst)) {
+        static const int logged = fprintf(stderr, "NEMO_HC_POST3 shared residuals\n");
+        GGML_UNUSED(logged);
+        const ggml_cuda_kernel_launch_params params(dim3(12, n_tokens), dim3(256), 0, ctx.stream());
+        ggml_cuda_kernel_launch(hc_post_3, params, (const float *) x->data, (const float *) residual->data,
+                (const float *) post->data, (const float *) comb->data, (float *) dst->data);
+        return;
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * hc * n_tokens;
