@@ -72,6 +72,9 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
     ggml_tensor * inp_pos = build_inp_pos();
     auto * inp_attn = build_attn_inp_kv_iswa();
+    if (inp_attn->get_kq_mask_swa() && n_embd == 6656) {
+        ggml_set_name(inp_attn->get_kq_mask_swa(), "glim.swa");
+    }
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     const float kq_scale = 1.0f / sqrtf(float(n_embd_head));
@@ -98,6 +101,14 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
+
+            const char * group = getenv(n_tokens <= 16 ? "GLIM_VERIFY" : "GLIM_QKV");
+            if ((!group || atoi(group)) && n_embd == 6656 && n_tokens > 1 && Qcur->op == GGML_OP_RESHAPE && Kcur->op == GGML_OP_RESHAPE && Vcur->op == GGML_OP_RESHAPE) {
+                ggml_set_name(attn_inp, "glim.qkv");
+                for (auto * projection : {Qcur, Kcur, Vcur}) {
+                    ggml_build_forward_order(gf, projection->src[0]);
+                }
+            }
 
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
@@ -134,6 +145,9 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
 
             ggml_tensor * gate = build_lora_mm(model.layers[il].wqkv_gate, attn_inp);
             cb(gate, "attn_gate_proj", il);
+            if (n_embd == 6656 && gate->op == GGML_OP_MUL_MAT) {
+                ggml_set_name(gate, "glim.gate");
+            }
 
             gate = ggml_sigmoid(ctx0, gate);
             cb(gate, "attn_gate_sig", il);
@@ -154,6 +168,9 @@ llama_model_muse_glimmer::graph::graph(const llama_model & model, const llm_grap
         // pre-FFN norm
         cur = build_norm(ffn_inp, model.layers[il].ffn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
+        if (n_embd == 6656 && n_tokens > 1) {
+            ggml_set_name(cur, "glim.ffn");
+        }
 
         // SwiGLU dense FFN
         cur = build_ffn(cur,

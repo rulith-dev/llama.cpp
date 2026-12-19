@@ -1,5 +1,7 @@
 #include "common.cuh"
 
+bool ggml_cuda_glim_vec(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int count);
+
 #define MMVQ_MAX_BATCH_SIZE 8 // Max. batch size for which to use MMVQ kernels.
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);

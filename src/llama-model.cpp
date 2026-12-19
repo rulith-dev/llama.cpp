@@ -3757,6 +3757,31 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
 
     llm->res->set_outputs(params);
 
+    if (arch == LLM_ARCH_MUSE_GLIMMER) {
+        const bool reference = getenv("GLIM_REFERENCE") && atoi(getenv("GLIM_REFERENCE"));
+        const bool fixture = hparams.n_embd == 256 && hparams.n_layer() == 4 && getenv("GLIM_FIXTURE") && atoi(getenv("GLIM_FIXTURE"));
+        const char * blas = getenv("GLIM_BLAS");
+        const uint32_t min_rows = blas ? 256 : 512;
+        const bool wide = (fixture || (hparams.n_embd == 6656 && hparams.n_layer() == 52)) &&
+            (!blas || atoi(blas)) && params.ubatch.n_tokens >= min_rows;
+        auto * graph = llm->res->get_gf();
+        const bool few = hparams.n_embd == 6656 && hparams.n_layer() == 52 && getenv("GLIM_FEW") && atoi(getenv("GLIM_FEW"));
+        for (int i = 0; (reference || wide || few) && i < ggml_graph_n_nodes(graph); ++i) {
+            auto * node = ggml_graph_node(graph, i);
+            if (node->op != GGML_OP_MUL_MAT || node->src[0]->op != GGML_OP_NONE || !ggml_is_matrix(node->src[0])) {
+                continue;
+            }
+            if (reference) {
+                ggml_set_name(node, "glim.reference");
+            } else if (few && node->src[0]->type == GGML_TYPE_Q4_K && node->src[0]->ne[0] == 19968 &&
+                    node->ne[0] == 6656 && node->ne[1] == 16) {
+                ggml_set_name(node, "glim.tile.32");
+            } else if (wide && node->src[0]->type == GGML_TYPE_Q4_K && node->ne[1] >= min_rows && node->ne[1] <= 2048) {
+                ggml_set_name(node, "glim.read");
+            }
+        }
+    }
+
     return llm->res->get_gf();
 }
 

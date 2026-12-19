@@ -1397,7 +1397,8 @@ static int strix_mmvq_i8_q4k_min_cols() {
 }
 
 static bool ggml_cuda_mul_mat_vec_q4_K_i8(
-        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        ggml_cuda_pool_alloc<char> * shared = nullptr) {
     const int ncols    = src1->ne[1];
     const int min_cols = strix_mmvq_i8_q4k_min_cols();
     const int cc       = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -1412,8 +1413,10 @@ static bool ggml_cuda_mul_mat_vec_q4_K_i8(
     const int ne00 = src1->ne[0];
     const int nsb  = ne00/QK_K;
     const int nq   = mmvq_i8_nq(ncols);
-    ggml_cuda_pool_alloc<char> y(ctx.pool(), (size_t) nsb*16*nq*16 + (size_t) nsb*4*nq*2*sizeof(float));
-    {
+    ggml_cuda_pool_alloc<char> local(ctx.pool());
+    auto & y = shared ? *shared : local;
+    if (!y.get()) {
+        y.alloc((size_t) nsb*16*nq*16 + (size_t) nsb*4*nq*2*sizeof(float));
         const dim3 num_blocks((ne00 + CUDA_QUANTIZE_BLOCK_SIZE - 1)/CUDA_QUANTIZE_BLOCK_SIZE, ncols, 1);
         quantize_q8_1_q4_K_i8<<<num_blocks, CUDA_QUANTIZE_BLOCK_SIZE, 0, stream>>>(
             (const float *) src1->data, y.get(), ne00, src1->nb[1]/sizeof(float), nq);
@@ -1435,6 +1438,32 @@ static bool ggml_cuda_mul_mat_vec_q4_K_i8(
         case 7: mul_mat_vec_q4_K_i8<7><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;
         case 8: mul_mat_vec_q4_K_i8<8><<<block_nums, block_dims, 0, stream>>>(vx, y.get(), dst_d, ne00, nrows_x, stride_row_x, stride_col_dst); break;
         default: return false;
+    }
+    return true;
+}
+
+bool ggml_cuda_glim_vec(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int count) {
+    const auto * input = nodes[0]->src[1];
+    const int rows = input->ne[1];
+    if (strix_mmvq_i8_q4k_min_cols() != 2 || getenv("STRIX_MMVQ_I8_CHECK") || rows < 2 || rows > 32 ||
+            (rows > 8 && (getenv("STRIX_Q_VEC_CHUNK_MAX") || getenv("STRIX_Q_VEC_CHUNK_ROWS")))) {
+        return false;
+    }
+    for (int col = 0; col < rows; col += 8) {
+        ggml_cuda_pool_alloc<char> packed(ctx.pool());
+        ggml_tensor part = *input;
+        part.ne[1] = std::min(8, rows - col);
+        part.data = (char *) input->data + col*input->nb[1];
+        for (int index = 0; index < count; ++index) {
+            ggml_tensor output = *nodes[index];
+            output.ne[1] = part.ne[1];
+            output.data = (char *) output.data + col*output.nb[1];
+            if (part.ne[1] == 1) {
+                ggml_cuda_mul_mat_vec_q(ctx, output.src[0], &part, nullptr, &output);
+            } else {
+                GGML_ASSERT(ggml_cuda_mul_mat_vec_q4_K_i8(ctx, output.src[0], &part, &output, &packed));
+            }
+        }
     }
     return true;
 }
@@ -2163,7 +2192,7 @@ void ggml_cuda_mul_mat_vec_q(
     // STRIX_MMVQ_I8_CHECK=1 (graphs off): the product the usual way, then again through the lane-ordered path into
     // scratch, compared bit for bit (see the end of this function)
     static const bool i8_check = getenv("STRIX_MMVQ_I8_CHECK") && atoi(getenv("STRIX_MMVQ_I8_CHECK")) != 0;
-    if (!i8_check && !ids && !fusion &&
+    if (!i8_check && !ids && !fusion && (strcmp(dst->name, "glim.bench.generic") || !getenv("GLIM_BENCH")) &&
             (ggml_cuda_mul_mat_vec_q8_0_i8(ctx, src0, src1, dst) || ggml_cuda_mul_mat_vec_q6_K_i8(ctx, src0, src1, dst) ||
              ggml_cuda_mul_mat_vec_q4_K_i8(ctx, src0, src1, dst))) {
         return;

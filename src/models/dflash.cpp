@@ -972,6 +972,14 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
         ggml_tensor * Kcur = build_lora_mm(layer.wk, noise_norm, layer.wk_s);
         const bool shared_kv = layer.wv == nullptr;
         ggml_tensor * Vcur = shared_kv ? Kcur : build_lora_mm(layer.wv, noise_norm, layer.wv_s);
+        const bool glim = n_embd == 6656 && n_layer == 5 && hparams.dflash_block_size == 16 && hparams.dflash_selector_rank == 256;
+        const char * group = getenv(n_tokens <= 16 ? "GLIM_VERIFY" : "GLIM_QKV");
+        if (glim && (!group || atoi(group)) && !shared_kv && n_tokens > 1) {
+            ggml_set_name(noise_norm, "glim.qkv");
+            for (auto * projection : {Qcur, Kcur, Vcur}) {
+                ggml_build_forward_order(gf, projection);
+            }
+        }
 
         Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens);
         Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
@@ -1020,6 +1028,9 @@ llama_model_dflash::graph<false>::graph(const llama_model & model, const llm_gra
             ffn_dynamic = build_lora_mm(layer.dflash_ffn_conv_proj, cur);
             cur = build_dflash2_conv(*this, cur, ffn_dynamic, layer.dflash_ffn_conv_base, 0);
             cb(cur, "ffn_conv_in", il);
+        }
+        if (glim && n_tokens > 1) {
+            ggml_set_name(cur, "glim.ffn");
         }
 
         cur = build_ffn(cur,

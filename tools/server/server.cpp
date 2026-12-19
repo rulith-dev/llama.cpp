@@ -11,6 +11,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "gguf.h"
 #include "log.h"
 
 #include <atomic>
@@ -154,6 +155,30 @@ int llama_server(int argc, char ** argv) {
 
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
+    }
+
+    // Select the measured prompt shape before fitting the model. An explicit batch limit wins.
+    if (!getenv("LLAMA_ARG_UBATCH") && params.n_ubatch == 512 && params.n_batch > 512 && !params.model.path.empty()) {
+        bool specified = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string arg(argv[i]);
+            specified |= arg == "-ub" || arg == "--ubatch-size" || arg == "--ubatch_size" ||
+                arg.find("-ub=") == 0 || arg.find("--ubatch-size=") == 0 || arg.find("--ubatch_size=") == 0;
+        }
+        if (!specified) {
+            gguf_context * meta = gguf_init_from_file(params.model.path.c_str(), {true, nullptr});
+            if (meta) {
+                const auto arch = gguf_find_key(meta, "general.architecture");
+                const auto width = gguf_find_key(meta, "muse-glimmer.embedding_length");
+                const auto layers = gguf_find_key(meta, "muse-glimmer.block_count");
+                if (arch >= 0 && gguf_get_kv_type(meta, arch) == GGUF_TYPE_STRING && !strcmp(gguf_get_val_str(meta, arch), "muse-glimmer") &&
+                        width >= 0 && gguf_get_kv_type(meta, width) == GGUF_TYPE_UINT32 && gguf_get_val_u32(meta, width) == 6656 &&
+                        layers >= 0 && gguf_get_kv_type(meta, layers) == GGUF_TYPE_UINT32 && gguf_get_val_u32(meta, layers) == 52) {
+                    params.n_ubatch = std::min<int32_t>(params.n_batch, 2048);
+                }
+                gguf_free(meta);
+            }
+        }
     }
 
     SRV_INF("%s", "initializing ...\n");

@@ -121,5 +121,24 @@ ggml_cgraph * clip_graph_muse_glimmer::build() {
     cb(x, "projected", -1);
 
     ggml_build_forward_expand(gf, x);
+    if (model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5) {
+        const char * blas = getenv("GLIM_BLAS");
+        const char * picture = getenv("GLIM_PICTURE");
+        // the vision tower's wide fills are an experiment and only run on request (GLIM_PICTURE=1): on gfx1151 they gave
+        // wrong picture embeddings (the text model then answered with garbage). The text model's read-in is not affected
+        const bool wide = (!blas || atoi(blas)) && picture && atoi(picture);
+        for (int index = 0; index < ggml_graph_n_nodes(gf); ++index) {
+            auto * node = ggml_graph_node(gf, index);
+            if (wide && node->op == GGML_OP_MUL_MAT &&
+                    (node->src[0]->type == GGML_TYPE_Q4_1 || node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_BF16) &&
+                    (node->ne[1] == 4000 || node->ne[1] == 1000 || (picture && (node->ne[1] == 512 || node->ne[1] == 2048)))) {
+                ggml_set_name(node, "glim.visual");
+            } else if (node->op == GGML_OP_FLASH_ATTN_EXT && node->src[3] == sp_mask) {
+                ggml_set_name(node, "glim.window");
+            } else if (node->op == GGML_OP_MUL_MAT && (node->src[0]->type == GGML_TYPE_Q4_1 || node->src[0]->type == GGML_TYPE_Q8_0)) {
+                ggml_set_name(node, "glim.picture");
+            }
+        }
+    }
     return gf;
 }

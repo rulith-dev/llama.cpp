@@ -1157,10 +1157,15 @@ static __global__ void flash_attn_tile(
     __syncthreads();
 
     // Main loop over KV cache:
-    const int k_VKQ_max = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const int bound = KV_max ? KV_max[sequence*gridDim.x + blockIdx.x] : ne11;
+    const int k_VKQ_max = DKQ == 96 && bound < 0 ? min(ne11, (~bound & 65535)*nbatch_fa) : bound;
+    const int skip = DKQ == 96 && bound < 0 ? (~bound >> 16) : 0;
     if (ncols2 == 1) {
         // Branch with out-of-bounds checks.
         int k_VKQ_0 = blockIdx.y*nbatch_fa;
+        if (skip > int(blockIdx.y)) {
+            k_VKQ_0 += ((skip - blockIdx.y + gridDim.y - 1)/gridDim.y)*gridDim.y*nbatch_fa;
+        }
         while (k_VKQ_0 <= k_VKQ_max - nbatch_fa) {
             constexpr bool oob_check = false;
             flash_attn_tile_iter<warp_size, nwarps, ncols1, ncols2, DKQ, DV, nbatch_fa, nbatch_K, use_logit_softcap, oob_check, gather>

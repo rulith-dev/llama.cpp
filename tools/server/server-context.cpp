@@ -73,6 +73,26 @@ struct strixllama_spec_timing {
 };
 static strixllama_spec_timing g_spec_timing;
 
+// Owner diagnostics for one text slot. Record raw logits before grammar or sampler filtering.
+static void glim_row(llama_context * ctx, int index, int pos, int row, int width, int proposal, int pick) {
+    const float * z = llama_get_logits_ith(ctx, index);
+    GGML_ASSERT(z);
+    const int count = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+    int a = 0, b = 1;
+    if (z[b] > z[a]) {
+        std::swap(a, b);
+    }
+    for (int i = 2; i < count; ++i) {
+        if (z[i] > z[a]) {
+            b = a;
+            a = i;
+        } else if (z[i] > z[b]) {
+            b = i;
+        }
+    }
+    fprintf(stderr, "GD row %d %d %d %d %d %d %.9g %d %.9g\n", pos, row, width, proposal, pick, a, z[a], b, z[b]);
+}
+
 // strixllama: a failing operator new reports the size it asked for and its call stack as module+offset before the
 // std::bad_alloc surfaces as "bad allocation". That message alone could not tell an out-of-memory machine from a
 // size computed out of garbage; on this machine it was the first (the commit limit, see docs/measuring.md).
@@ -397,6 +417,7 @@ static std::atomic<int> g_strix_draft_cap{ [] {
     const char * e = getenv("STRIX_SPEC_DRAFT_CAP");
     return e && *e ? std::max(0, atoi(e)) : INT_MAX;
 }() };
+
 
 struct server_slot {
     int id;
@@ -1616,6 +1637,7 @@ public:
     //  - when not in sleeping state
     //  - and, with thread-safe APIs (e.g., tokenizer calls)
     llama_model * model_tgt = nullptr;
+    bool glim_trace = false;
 
     mtmd_context * mctx = nullptr;
     // note: video_params.ffmpeg_bin_dir points into params_base, which outlives this struct
@@ -2074,6 +2096,15 @@ private:
         }
 
         vocab = llama_model_get_vocab(model_tgt);
+        char arch[64] = {};
+        const bool glim = params_base.n_parallel == 1 && llama_model_n_layer(model_tgt) == 52 &&
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 &&
+            !strcmp(arch, "muse-glimmer") && llama_model_n_embd(model_tgt) == 6656;
+        glim_trace = glim && getenv("GLIM_DRAFT_TRACE") && atoi(getenv("GLIM_DRAFT_TRACE"));
+        if (glim && common_log_get_jsonl() && getenv("GLIM_PLAN")) {
+            common_memory_breakdown_print(ctx_tgt);
+            LOG_JSON("glim_batch", common_json({{"batch", llama_n_batch(ctx_tgt)}, {"ubatch", llama_n_ubatch(ctx_tgt)}}));
+        }
 
         try {
             decision.init(model_tgt);
@@ -7331,6 +7362,17 @@ private:
                 id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
             }
 
+            if (glim_trace) {
+                if (slot.stats.n_gen == 0) {
+                    std::string line = "GD prompt";
+                    for (auto t : slot.prompt.tokens.get_text_tokens()) {
+                        line += " " + std::to_string(t);
+                    }
+                    fprintf(stderr, "%s\n", line.c_str());
+                }
+                glim_row(slot.ctx_tgt, tok_idx, slot.stats.n_gen, 0, 1, -1, id);
+            }
+
             slot.i_batch = -1;
 
             common_sampler_accept(slot.smpl.get(), id, true);
@@ -7474,6 +7516,13 @@ private:
                     SLT_INF(slot, "accepted %2zu/%2zu draft tokens\n", accepted.size() - 1, n_draft);
                 }
 
+                if (glim_trace) {
+                    for (size_t i = 0; i <= n_draft; ++i) {
+                        glim_row(slot.ctx_tgt, spec_i_batch[i], slot.stats.n_gen, i, n_draft + 1,
+                                i < n_draft ? slot.spec_draft[i] : -1, i < accepted.size() ? accepted[i] : -1);
+                    }
+                }
+
                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
 
                 slot.spec_draft = std::move(accepted);
@@ -7512,6 +7561,10 @@ private:
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
             slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            if (glim_trace) {
+                fprintf(stderr, "GD keep %d %zu %d %d\n", (int) slot.stats.n_gen, ids.size(),
+                        (int) slot.prompt.tokens.pos_next(), (int) llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;

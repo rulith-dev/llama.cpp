@@ -468,7 +468,9 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1> static __de
     }
 }
 
-template<ggml_type type, int J, bool fallback, ggml_prec prec_src1>
+enum class glim_store { plain, swiglu, bias, gelu, sigmoid };
+
+template<ggml_type type, int J, bool fallback, ggml_prec prec_src1, glim_store mode = glim_store::plain>
 static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
             const float * __restrict__ sum, const int * __restrict__ ids_dst, float * __restrict__ dst,
             const float * __restrict__ y_scale, const int stride, const int i_max, const int j_max) {
@@ -504,7 +506,20 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                     continue;
                 }
 
-                if constexpr (type == GGML_TYPE_NVFP4) {
+                if constexpr (mode != glim_store::plain) {
+                    const int offset = ids_dst[j]*stride + i;
+                    const float value = sum[(j0/tile_C::J + n)*tile_C::ne + l];
+                    if constexpr (mode == glim_store::swiglu) {
+                        const float gate = y_scale ? y_scale[offset] : dst[offset];
+                        dst[offset] = (gate / (1.0f + expf(-gate))) * value;
+                    } else if constexpr (mode == glim_store::sigmoid) {
+                        const float attention = y_scale ? y_scale[offset] : dst[offset];
+                        dst[offset] = attention * (1.0f / (1.0f + expf(-value)));
+                    } else {
+                        const float biased = value + y_scale[i];
+                        dst[offset] = mode == glim_store::gelu ? 0.5f*biased*(1.0f + erff(biased*0.7071067811865475244f)) : biased;
+                    }
+                } else if constexpr (type == GGML_TYPE_NVFP4) {
                     if (y_scale_used) {
                         dst[ids_dst[j]*stride + i] = y_scale[j] * sum[(j0/tile_C::J + n)*tile_C::ne + l];
                     } else {
@@ -869,7 +884,7 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, int load_J = J>
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, int load_J = J, glim_store mode = glim_store::plain>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -972,7 +987,9 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         }
     }
 
-    if (fixup) {
+    if constexpr (mode != glim_store::plain) {
+        ggml_cuda_mmq_write_back_mma<type, J, fallback, prec_src1, mode>(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_max_i, tile_y_max_j);
+    } else if (fixup) {
         write_back(sum, ids_dst, tmp_fixup + blockIdx.x*(J*I), y_scale, I, I, J);
     } else {
         write_back(sum, ids_dst, dst, y_scale, stride_col_dst, tile_x_max_i, tile_y_max_j);
@@ -1825,3 +1842,5 @@ void ggml_cuda_mul_mat_q(
         ggml_tensor * relu_sqr = nullptr, ggml_tensor * qkv = nullptr, ggml_tensor * down = nullptr);
 
 bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t n_experts);
+
+bool ggml_cuda_glim_products(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, ggml_tensor * output, glim_store mode, const ggml_tensor * rms = nullptr);

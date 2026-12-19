@@ -996,6 +996,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     int32_t n_embd_dec = 0;  // draft hidden size
     int32_t n_embd_enc = 0;  // target_layer_ids_n * target_hidden_size
     int32_t n_embd_tgt = 0;  // target model hidden size
+    bool glim_timing = false;
 
     int32_t     block_size    = 0;
     llama_token mask_token_id = 0;
@@ -1042,6 +1043,10 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
         n_embd_tgt    = llama_model_n_embd(model_tgt);
         n_embd_dec    = llama_model_n_embd(model_dft);
         n_embd_enc    = (int32_t) target_layer_ids_n * n_embd_tgt;
+        char arch[64] = {};
+        glim_timing = n_embd_tgt == 6656 && target_layer_ids_n == 5 && llama_model_n_layer(model_tgt) == 52 &&
+            getenv("GLIM_TAP_TIMING") && atoi(getenv("GLIM_TAP_TIMING")) &&
+            llama_model_meta_val_str(model_tgt, "general.architecture", arch, sizeof(arch)) > 0 && !strcmp(arch, "muse-glimmer");
 
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
@@ -1225,6 +1230,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
                 // gather target features per extract layer; the fused decode encodes and
                 // injects them into the K/V cache at the target positions
+                const int64_t begin = glim_timing ? ggml_time_us() : 0;
                 features_buf.resize((size_t) n_chunk * n_embd_enc);
                 for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
                     const float * layer = llama_get_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k]);
@@ -1244,7 +1250,13 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
                     const llama_pos pos_arr[4] = { p, p, p, 0 };
                     batch_inject.add_embd({ features_buf.data() + (size_t) i * n_embd_enc, 1, (size_t) n_embd_enc }, pos_arr, seq_id, false);
                 }
+                const int64_t gathered = glim_timing ? ggml_time_us() : 0;
                 const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                if (glim_timing && rc == 0) {
+                    llama_synchronize(ctx_dft);
+                    fprintf(stderr, "GLIM_TAPS rows=%d gather_us=%lld inject_us=%lld\n", n_chunk,
+                            (long long) (gathered - begin), (long long) (ggml_time_us() - gathered));
+                }
                 if (rc != 0) {
                     LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
                             __func__, rc, (int) n_chunk, (int) offset);

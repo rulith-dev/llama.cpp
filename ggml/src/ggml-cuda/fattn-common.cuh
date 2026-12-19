@@ -666,6 +666,35 @@ constexpr __device__ dequantize_V_t get_dequantize_V() {
     }
 }
 
+static __global__ void glim_mask_bounds(const uint16_t * mask, int * bounds, int keys, int rows, int stride, int columns, int batch) {
+    __shared__ int first;
+    __shared__ int last;
+    if (threadIdx.x == 0) {
+        first = keys;
+        last = -1;
+    }
+    __syncthreads();
+    const int begin = blockIdx.x*columns;
+    int low = keys;
+    int high = -1;
+    for (int row = begin; row < min(begin + columns, rows); ++row) {
+        for (int col = threadIdx.x; col < keys; col += blockDim.x) {
+            if (mask[int64_t(row)*stride + col] != 0xfc00u) {
+                low = min(low, col);
+                high = max(high, col);
+            }
+        }
+    }
+    atomicMin(&first, low);
+    atomicMax(&last, high);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int lower = last < 0 ? 0 : first/batch;
+        const int upper = last < 0 ? 1 : last/batch + 1;
+        bounds[blockIdx.x] = ~((lower << 16) | upper);
+    }
+}
+
 template <int ncols1>
 __launch_bounds__(FATTN_KQ_STRIDE/2, 1)
 static __global__ void flash_attn_mask_to_KV_max(
@@ -1120,7 +1149,21 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths.
     const bool scan_mask = !use_sparse && mask && K->ne[1] % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1);
-    if (scan_mask) {
+    static const bool window = !getenv("GLIM_WINDOW") || atoi(getenv("GLIM_WINDOW")) != 0;
+    const bool text_window = stream_k && DV == 128 && Q->ne[2] == 32 && K->ne[2] == 2 && mask && !strcmp(mask->name, "glim.swa");
+    const bool image_window = !stream_k && DV == 96 && Q->ne[2] == 16 && K->ne[2] == 16 && !strcmp(dst->name, "glim.window");
+    if (window && GGML_CUDA_CC_IS_RDNA3_5(cc) && (text_window || image_window) && !use_sparse && !kv_gather &&
+            mask && Q->ne[3] == 1 && mask->ne[3] == 1 && mask->ne[2] == 1 && mask->ne[1] >= Q->ne[1] &&
+            mask->ne[0] == K->ne[1] && ggml_is_contiguous(mask) && Q->ne[1] >= 16 && K->ne[1] > (text_window ? 2048 : 1024) &&
+            K->ne[1] <= int64_t(32767)*nbatch_fa && (!text_window || K->ne[1] % FATTN_KQ_STRIDE == 0)) {
+        KV_max.alloc(ntiles_x);
+        glim_mask_bounds<<<ntiles_x, 128, 0, main_stream>>>((const uint16_t *) mask->data, KV_max.ptr, K->ne[1], Q->ne[1],
+            mask->nb[1]/sizeof(half), ncols1, nbatch_fa);
+        CUDA_CHECK(cudaGetLastError());
+        if (getenv("GLIM_TRACE")) {
+            fprintf(stderr, "GLIM_WINDOW %s rows=%lld keys=%lld\n", text_window ? "text" : "vision", (long long) Q->ne[1], (long long) K->ne[1]);
+        }
+    } else if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
         const int64_t s33 = mask->nb[3] / sizeof(half2);
 

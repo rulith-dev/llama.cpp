@@ -5,6 +5,165 @@
 
 #include <cstdint>
 
+template<ggml_type type, int width, glim_store mode>
+static __global__ void glim_product(const char * weight, const int * packed, float * output, const float * extra,
+        int blocks, int height, int rows, const char * key, const char * value, float * key_out, float * value_out, int kv) {
+#if defined(RDNA3_5)
+    constexpr int tile = ggml_cuda_mmq_get_I(type, width, false, GGML_PREC_Q8);
+    const int col = blockIdx.y*width;
+    int row = blockIdx.x*tile;
+    if constexpr (mode == glim_store::plain) {
+        if (row >= height) {
+            row -= height;
+            const bool second = row >= kv;
+            weight = second ? value : key;
+            output = second ? value_out : key_out;
+            row -= second ? kv : 0;
+            height = kv;
+        }
+    }
+    extern __shared__ int data_mul_mat_q[];
+    const int lane = threadIdx.y*blockDim.x + threadIdx.x;
+    if (lane < width) {
+        data_mul_mat_q[lane] = lane;
+    }
+    __syncthreads();
+    const int offset = col*height + row;
+    constexpr bool bias = mode == glim_store::bias || mode == glim_store::gelu;
+    mul_mat_q_process_tile<type, width, false, false, GGML_PREC_Q8, width, mode>(weight, row*blocks,
+        packed + col*(sizeof(block_q8_1_mmq)/sizeof(int)), data_mul_mat_q, output + offset, nullptr,
+        extra ? extra + (bias ? row : offset) : nullptr, blocks, rows, height, height - row - 1, rows - col - 1, 0, blocks);
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+template<ggml_type type, int width, glim_store mode>
+static void glim_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_mmq_config & config, int shared,
+        ggml_tensor * product, const int * packed, ggml_tensor * output, const ggml_tensor * extra, ggml_tensor ** qkv = nullptr) {
+    const auto * weight = product->src[0];
+    const int blocks = weight->ne[0]/ggml_blck_size(type);
+    const int height = weight->ne[1];
+    const int rows = product->ne[1];
+    const int kv = qkv ? qkv[1]->ne[0] : 0;
+    const dim3 grid((height + 2*kv)/config.I, (rows + width - 1)/width);
+    const dim3 threads(32, config.nthreads/32);
+    glim_product<type, width, mode><<<grid, threads, shared, ctx.stream()>>>(
+        (const char *) weight->data, packed, (float *) output->data,
+        extra && extra->data != output->data ? (const float *) extra->data : nullptr, blocks, height, rows,
+        qkv ? (const char *) qkv[1]->src[0]->data : nullptr, qkv ? (const char *) qkv[2]->src[0]->data : nullptr,
+        qkv ? (float *) qkv[1]->data : nullptr, qkv ? (float *) qkv[2]->data : nullptr, kv);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template<int width>
+static void glim_text(ggml_backend_cuda_context & ctx, const ggml_cuda_mmq_config & config, int shared,
+        ggml_tensor ** nodes, const int * packed, ggml_tensor * output, glim_store mode) {
+    if (mode == glim_store::swiglu) {
+        glim_launch<GGML_TYPE_Q4_K, width, glim_store::plain>(ctx, config, shared, nodes[0], packed, nodes[0], nullptr);
+        glim_launch<GGML_TYPE_Q4_K, width, glim_store::swiglu>(ctx, config, shared, nodes[1], packed, output, nodes[0]);
+    } else if (mode == glim_store::sigmoid) {
+        glim_launch<GGML_TYPE_Q4_K, width, glim_store::sigmoid>(ctx, config, shared, nodes[0], packed, output, output->src[0]);
+    } else {
+        glim_launch<GGML_TYPE_Q4_K, width, glim_store::plain>(ctx, config, shared, nodes[0], packed, nodes[0], nullptr, nodes);
+    }
+}
+
+static __global__ void glim_rms_pack(const float * input, const float * weight, block_q8_1_mmq * packed, int width, float epsilon) {
+#if defined(RDNA3_5)
+    __shared__ float sums[32];
+    __shared__ float4 values[6656/4];
+    const int row = blockIdx.x;
+    input += row*width;
+    float squares = 0.0f;
+    for (int col = threadIdx.x; col < width; col += 1024) {
+        const float value = input[col];
+        squares += value*value;
+    }
+    squares = block_reduce<block_reduce_method::SUM, 1024>(squares, sums);
+    const float scale = rsqrtf(squares/width + epsilon);
+    for (int col = threadIdx.x; col < width; col += 1024) {
+        ((float *) values)[col] = scale * input[col] * weight[col];
+    }
+    __syncthreads();
+    for (int col = threadIdx.x; col < width/4; col += 1024) {
+        const float4 part = values[col];
+        float peak = fmaxf(fabsf(part.x), fabsf(part.y));
+        peak = fmaxf(peak, fabsf(part.z));
+        peak = fmaxf(peak, fabsf(part.w));
+        float sum = part.x + part.y + part.z + part.w;
+#pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) {
+            peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, offset, WARP_SIZE));
+            sum += __shfl_xor_sync(0xffffffff, sum, offset, WARP_SIZE);
+        }
+        const float inverse = 127.0f/peak;
+        char4 quant;
+        quant.x = roundf(part.x*inverse);
+        quant.y = roundf(part.y*inverse);
+        quant.z = roundf(part.z*inverse);
+        quant.w = roundf(part.w*inverse);
+        auto & block = packed[(col/32)*gridDim.x + row];
+        ((char4 *) block.qs)[col%32] = quant;
+        if (col%8 == 0) {
+            block.ds4[(col%32)/8] = make_half2(1.0f/inverse, sum);
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+bool ggml_cuda_glim_products(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, ggml_tensor * output, glim_store mode, const ggml_tensor * rms) {
+    const auto * input = nodes[0]->src[1];
+    const auto type = nodes[0]->src[0]->type;
+    const int rows = input->ne[1];
+    const int width = rows <= 16 ? 16 : rows <= 32 ? 32 : 128;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    if (!GGML_CUDA_CC_IS_RDNA3_5(cc) || !ggml_cuda_should_use_mmq(type, cc, rows, 0) ||
+            (type != GGML_TYPE_Q4_K && width != 128) || (width == 128 && (rows + 111)/112 == (rows + 127)/128)) {
+        return false;
+    }
+    const auto config = ggml_cuda_mmq_get_config(type, width, false, cc, GGML_PREC_Q8);
+    if (config.type == GGML_TYPE_COUNT || config.stream_k || config.nthreads < width) {
+        return false;
+    }
+    const auto shared = mmq_get_nbytes_shared(config, cc);
+    if (shared > ggml_cuda_info().devices[ctx.device].smpbo) {
+        return false;
+    }
+    const int inner = input->ne[0];
+    const int padded = GGML_PAD(inner, MATRIX_ROW_PADDING);
+    const size_t size = size_t(rows)*padded/QK8_1_MMQ*sizeof(block_q8_1_mmq) + 128*sizeof(block_q8_1_mmq) + 1024;
+    ggml_cuda_pool_alloc<int> packed(ctx.pool(), size/sizeof(int));
+    if (rms) {
+        float epsilon;
+        memcpy(&epsilon, rms->op_params, sizeof(epsilon));
+        glim_rms_pack<<<rows, 1024, 0, ctx.stream()>>>((const float *) rms->src[0]->data, (const float *) input->src[1]->data,
+            (block_q8_1_mmq *) packed.get(), inner, epsilon);
+    } else {
+        quantize_mmq_q8_1_cuda((const float *) input->data, nullptr, packed.get(), type, inner, inner,
+            int64_t(inner)*rows, int64_t(inner)*rows, padded, rows, 1, 1, ctx.stream());
+    }
+    CUDA_CHECK(cudaGetLastError());
+    if (type == GGML_TYPE_Q4_K) {
+        if (width == 16) {
+            glim_text<16>(ctx, config, shared, nodes, packed.get(), output, mode);
+        } else if (width == 32) {
+            glim_text<32>(ctx, config, shared, nodes, packed.get(), output, mode);
+        } else {
+            glim_text<128>(ctx, config, shared, nodes, packed.get(), output, mode);
+        }
+    } else if (type == GGML_TYPE_Q8_0) {
+        glim_launch<GGML_TYPE_Q8_0, 128, glim_store::bias>(ctx, config, shared, nodes[0], packed.get(), output, nodes[1]->src[1]);
+    } else if (mode == glim_store::gelu) {
+        glim_launch<GGML_TYPE_Q4_1, 128, glim_store::gelu>(ctx, config, shared, nodes[0], packed.get(), output, nodes[1]->src[1]);
+    } else {
+        glim_launch<GGML_TYPE_Q4_1, 128, glim_store::bias>(ctx, config, shared, nodes[0], packed.get(), output, nodes[1]->src[1]);
+    }
+    return true;
+}
+
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
         case GGML_TYPE_Q1_0:
@@ -291,6 +450,26 @@ void ggml_cuda_mul_mat_q(
                 ntiles_J_best = ntiles_x;
             }
         }
+    }
+    if (!ids && !strncmp(dst->name, "glim.tile.", 10) && GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        const int j = atoi(dst->name + 10);
+        if (j >= 16 && j <= 128 && j % 16 == 0 && (ne01 % 128 == 0 || (j & (j - 1)) == 0)) {
+            const auto config = ggml_cuda_mmq_get_config(src0->type, j, fallback, cc, prec_src1);
+            if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                J_best = j;
+                nthreads_best = config.nthreads;
+                if (ne11 == 16 && getenv("GLIM_TRACE")) {
+                    fprintf(stderr, "GLIM_FEW j=%d rows=16\n", j);
+                }
+            }
+        }
+    }
+    if (!ids && !strncmp(dst->name, "glim.bench.mmq", 14) && getenv("GLIM_BENCH") && GGML_CUDA_CC_IS_RDNA3_5(cc)) {
+        const int width = atoi(dst->name + 14);
+        const auto config = ggml_cuda_mmq_get_config(src0->type, width, fallback, cc, prec_src1);
+        GGML_ASSERT(config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo);
+        J_best = width;
+        nthreads_best = config.nthreads;
     }
     GGML_ASSERT(J_best > 0);
 

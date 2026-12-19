@@ -2553,6 +2553,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens) {
     bool extracted = false;
+    int64_t begin = 0;
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -2578,8 +2579,17 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         ggml_backend_t backend = ggml_backend_sched_get_tensor_backend(sched.get(), t);
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
+        if (!extracted && model.arch == LLM_ARCH_MUSE_GLIMMER && model.hparams.n_embd == 6656 && model.hparams.n_layer() == 52 &&
+                getenv("GLIM_TAP_TIMING") && atoi(getenv("GLIM_TAP_TIMING"))) {
+            ggml_backend_sched_synchronize(sched.get());
+            begin = ggml_time_us();
+        }
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
         extracted = true;
+    }
+    if (begin) {
+        ggml_backend_sched_synchronize(sched.get());
+        fprintf(stderr, "GLIM_TAPS rows=%zu copy_us=%lld\n", n_tokens, (long long) (ggml_time_us() - begin));
     }
     return extracted;
 }

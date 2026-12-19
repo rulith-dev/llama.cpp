@@ -1935,13 +1935,20 @@ static __global__ void flash_attn_ext_f16(
 
         const float slope = ncols2 == 1 ? get_alibi_slope(max_bias, zt_Q, n_head_log2, m0, m1) : 1.0f;
 
+        const bool split_tile = kb0_start != 0;
         if (use_sparse) {
             kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
         } else if (KV_max) {
-            kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+            const int bound = KV_max[sequence*iter_j + jt];
+            if (DKQ == 128 && bound < 0) {
+                kb0_start = min(kb0_stop - 1, max(kb0_start, ~bound >> 16));
+                kb0_stop = max(kb0_start + 1, min(kb0_stop, ~bound & 65535));
+            } else {
+                kb0_stop = min(kb0_stop, bound / nbatch_fa);
+            }
         }
         constexpr bool is_fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
-        if (kb0_start == 0) {
+        if (!split_tile) {
             constexpr bool needs_fixup = false; // CUDA block is working on an entire tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, V_is_K_view, use_sparse, needs_fixup, is_fixup>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
@@ -1987,7 +1994,13 @@ static __global__ void flash_attn_ext_f16(
     if (use_sparse) {
         kb0_stop = min(kb0_stop, (KV_max[(sequence % ne33)*iter_j + jt] + nbatch_fa - 1) / nbatch_fa);
     } else if (KV_max) {
-        kb0_stop = min(kb0_stop, KV_max[sequence*iter_j + jt] / nbatch_fa);
+        const int bound = KV_max[sequence*iter_j + jt];
+        if (DKQ == 128 && bound < 0) {
+            kb0_start = min(kb0_stop - 1, max(kb0_start, ~bound >> 16));
+            kb0_stop = max(kb0_start + 1, min(kb0_stop, ~bound & 65535));
+        } else {
+            kb0_stop = min(kb0_stop, bound / nbatch_fa);
+        }
     }
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
