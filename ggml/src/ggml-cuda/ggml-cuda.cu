@@ -2623,6 +2623,28 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 
+// Graph capture and dispatch must agree on the direct vector path (issue #42).
+static bool ggml_cuda_mul_mat_id_use_vec(const ggml_tensor * dst, const int cc, const int warp_size) {
+    const ggml_tensor * a = dst->src[0];
+    const ggml_tensor * b = dst->src[1];
+    const int64_t n = dst->ne[2];
+    static const int cap = getenv("STRIX_MOE_VEC_MAX") ? atoi(getenv("STRIX_MOE_VEC_MAX")) : MMVQ_MAX_BATCH_SIZE;
+
+    if (ggml_is_quantized(a->type)) {
+        return n <= MMVQ_MAX_BATCH_SIZE && n <= cap && n <= get_mmvq_mmid_max_batch(a->type, cc);
+    }
+
+    // MMVF reads pairs. The second LoRA product may have an odd inner rank.
+    if (!GGML_CUDA_CC_IS_AMD(cc) || n > MMVF_MAX_BATCH_SIZE || a->ne[0] % 2 != 0 ||
+        a->nb[1] % (2 * ggml_type_size(a->type)) != 0 || b->nb[2] % (2 * sizeof(float)) != 0) {
+        return false;
+    }
+
+    // Keep the tiled kernel and its accumulator above the cap when possible.
+    // Small LoRA factors can miss its tile constraints at seven or eight tokens.
+    return n <= cap || (cap > 0 && !ggml_cuda_should_use_mmf(a->type, cc, warp_size, a->ne, a->nb, b->ne[2], true));
+}
+
 // returns true when ggml_cuda_mul_mat_id takes the fallback path that requires stream synchronization
 // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
 static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int cc) {
@@ -2635,14 +2657,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return true;
     }
 
-    if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {
-        if (ggml_is_quantized(src0->type)) {
-            if (dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc)) {
-                return false;
-            }
-        } else if (GGML_CUDA_CC_IS_AMD(cc)) {
-            return false;
-        }
+    if (ggml_cuda_mul_mat_id_use_vec(dst, cc, warp_size)) {
+        return false;
     }
 
     if (ggml_cuda_should_use_mmq(src0->type, cc, src1->ne[2], /*n_experts=*/src0->ne[2])) {
@@ -2671,25 +2687,13 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
-        static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
-        // strixllama: STRIX_MOE_VEC_MAX=n sends the routed experts of more than n tokens to the tiled kernel, which
-        // dequantizes an expert's weights once for all its tokens where the vector kernel does it per token. At 6,
-        // eight conversations decode +6% summed, four no worse. The manager sets it when several slots are
-        // configured; the default is upstream's limit (8), so one conversation's results do not change
-        static const int moe_vec_max = getenv("STRIX_MOE_VEC_MAX") ? atoi(getenv("STRIX_MOE_VEC_MAX")) : 8;
-        if (ne2 <= MMVQ_MAX_BATCH_SIZE && ne2 <= moe_vec_max) {
+        if (ggml_cuda_mul_mat_id_use_vec(dst, cc, warp_size)) {
             if (ggml_is_quantized(src0->type)) {
-                const int mmvq_mmid_max = get_mmvq_mmid_max_batch(src0->type, cc);
-                if (ne2 <= mmvq_mmid_max) {
-                    ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
-                    return;
-                }
+                ggml_cuda_mul_mat_vec_q(ctx, src0, src1, ids, dst);
             } else {
-                if (GGML_CUDA_CC_IS_AMD(cc)) {
-                    ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
-                    return;
-                }
+                ggml_cuda_mul_mat_vec_f(ctx, src0, src1, ids, dst);
             }
+            return;
         }
 
         // strixllama: a verify step of several conversations (5-16 tokens) is more than the vector kernel takes
